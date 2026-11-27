@@ -63,6 +63,9 @@ def main():
     package = read_json5(project / 'entry/oh-package.json5')
     package.setdefault('dependencies', {})['libconsumer.so'] = 'file:./src/main/cpp/types/libconsumer'
     save(project / 'entry/oh-package.json5', package)
+    lint = read_json5(project / 'code-linter.json5')
+    lint.setdefault('rules', {})['eqeqeq'] = 'error'
+    save(project / 'code-linter.json5', lint)
     module = read_json5(project / 'entry/src/main/module.json5')
     module['module']['extensionAbilities'] = [{'name': 'ConsumerVpnExtension',
         'srcEntry': './ets/vpnextension/ConsumerVpnExtension.ets', 'type': 'vpn', 'exported': False}]
