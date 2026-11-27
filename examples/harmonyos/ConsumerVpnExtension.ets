@@ -5,6 +5,7 @@ import { vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import native from 'libconsumer.so';
+interface ConsumerRequest { run: string; endpoint: string; peerPublicKey: string; clientAddress: string; peerAddress: string; }
 
 // 示例仅接收运行时配置，密钥在扩展进程中生成并在 Native 传递后清空引用。
 export default class ConsumerVpnExtension extends VpnExtensionAbility {
@@ -12,7 +13,14 @@ export default class ConsumerVpnExtension extends VpnExtensionAbility {
   private timer: number = -1;
   private stopped: boolean = false;
   private run: string = '';
-  onCreate(want: Want): void { this.start(want).catch((): void => { this.report(false); }); }
+  onCreate(want: Want): void {
+    this.start(want).catch(async (): Promise<void> => {
+      native.stop();
+      await this.connection?.destroy().catch((): void => {});
+      this.report(false);
+      hilog.error(0, 'VpnCoreConsumer', 'CONSUMER_EXTENSION_FAILED|run=%{public}s', this.run);
+    });
+  }
   private report(connected: boolean): void {
     const path: string = `${this.context.filesDir}/consumer-result.json`;
     let file: fileIo.File | undefined = undefined;
@@ -22,11 +30,15 @@ export default class ConsumerVpnExtension extends VpnExtensionAbility {
     } finally { if (file !== undefined) { fileIo.closeSync(file); } }
   }
   private async start(want: Want): Promise<void> {
-    this.run = String(want.parameters?.run ?? '');
-    const endpoint: string = String(want.parameters?.endpoint ?? '');
-    const peerKey: string = String(want.parameters?.peerPublicKey ?? '');
-    const client: string = String(want.parameters?.clientAddress ?? '');
-    const peer: string = String(want.parameters?.peerAddress ?? '');
+    const request: ConsumerRequest = JSON.parse(fileIo.readTextSync(
+      `${this.context.filesDir}/consumer-request.json`)) as ConsumerRequest;
+    const expectedRun: string = String(want.parameters?.run ?? '');
+    if (expectedRun && expectedRun !== request.run) { throw new Error('Stale connection request'); }
+    this.run = request.run;
+    const endpoint: string = request.endpoint;
+    const peerKey: string = request.peerPublicKey;
+    const client: string = request.clientAddress;
+    const peer: string = request.peerAddress;
     if (!/^[a-z0-9]{16,64}$/.test(this.run) || !client || !peer || !endpoint || !peerKey) {
       throw new Error('Missing explicit runtime configuration');
     }
@@ -66,6 +78,11 @@ export default class ConsumerVpnExtension extends VpnExtensionAbility {
     if (this.timer >= 0) { clearInterval(this.timer); this.timer = -1; }
     native.stop();
     this.connection?.destroy().catch((): void => {});
+    try {
+      const path: string = `${this.context.filesDir}/consumer-request.json`;
+      const request: ConsumerRequest = JSON.parse(fileIo.readTextSync(path)) as ConsumerRequest;
+      if (request.run === this.run) { fileIo.unlinkSync(path); }
+    } catch (_) { }
     hilog.info(0, 'VpnCoreConsumer', 'CONSUMER_STOPPED|run=%{public}s', this.run);
   }
 }

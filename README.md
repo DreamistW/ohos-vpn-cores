@@ -65,7 +65,7 @@ devecocli build --modules entry
 devecocli run --module entry --device $ConfirmedDevice --skip-build
 ```
 
-示例通过运行时 Want 参数接收 `run`、`endpoint`、`peerPublicKey`、`clientAddress`、`peerAddress`、`echoPort`、`token`。`run` 使用每轮唯一的 16–64 位小写字母/数字串；只用于关联测试。扩展在设备内存中生成临时密钥，仅输出公钥以便配置临时 Peer，不通过参数、源码或文件传入私钥。需要对端提供真实 TCP echo。看到 `CONSUMER_HANDSHAKE PASS` 后仍需 `CONSUMER_DATA PASS`，构建或 UI 启动不代表 WireGuard 数据面成功。传入 `action=stop` 结束示例，宿主必须恢复此前的 VPN 状态。
+示例通过运行时 Want 参数接收 `run`、`endpoint`、`peerPublicKey`、`clientAddress`、`peerAddress`、`echoPort`、`token`。`run` 使用每轮唯一的 16–64 位小写字母/数字串；只用于关联测试。扩展在设备内存中生成临时密钥，仅输出公钥以便配置临时 Peer，不通过参数、源码或文件传入私钥。为处理首次系统授权后的 Want 重建，示例短时保存本轮非敏感连接请求，扩展停止时按 run 匹配删除；其中不含私钥、auth key 或账户信息。需要对端提供真实 TCP echo。看到 `CONSUMER_HANDSHAKE PASS` 后仍需 `CONSUMER_DATA PASS`，构建或 UI 启动不代表 WireGuard 数据面成功。传入 `action=stop` 结束示例，宿主必须恢复此前的 VPN 状态。
 
 示例只覆盖单 IPv4 地址、单 Peer、一个显式路由和 TCP 回显，生产应用应补齐输入校验、权限拒绝、停止/启动串行化与错误恢复。
 

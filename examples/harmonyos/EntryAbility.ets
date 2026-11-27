@@ -7,6 +7,7 @@ import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import native from 'libconsumer.so';
 interface ConsumerResult { run: string; connected: boolean; }
+interface ConsumerRequest { run: string; endpoint: string; peerPublicKey: string; clientAddress: string; peerAddress: string; }
 
 // UI 进程发起普通 socket 探针，独立于已保护物理网络的 VPN 扩展进程。
 export default class EntryAbility extends UIAbility {
@@ -29,6 +30,15 @@ export default class EntryAbility extends UIAbility {
     const peer: string = String(want.parameters?.peerAddress ?? '');
     const token: string = String(want.parameters?.token ?? '');
     const port: number = Number(want.parameters?.echoPort ?? 0);
+    // 系统首次授权可能重新创建 Want；只持久化本轮公开配置，绝不写入私钥。
+    const request: ConsumerRequest = { run: run, endpoint: String(want.parameters?.endpoint ?? ''),
+      peerPublicKey: String(want.parameters?.peerPublicKey ?? ''),
+      clientAddress: String(want.parameters?.clientAddress ?? ''), peerAddress: peer };
+    const requestPath: string = `${this.context.filesDir}/consumer-request.json`;
+    const file: fileIo.File = fileIo.openSync(`${requestPath}.tmp`,
+      fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+    try { fileIo.writeSync(file.fd, JSON.stringify(request)); } finally { fileIo.closeSync(file); }
+    fileIo.renameSync(`${requestPath}.tmp`, requestPath);
     vpnExtension.startVpnExtensionAbility(target).then((): void => {
       const began: number = Date.now();
       this.poll = setInterval((): void => {
