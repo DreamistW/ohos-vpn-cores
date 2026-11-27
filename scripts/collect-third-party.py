@@ -12,7 +12,7 @@ import subprocess
 def collect(destination, identity, source):
     files = []
     for path in sorted(source.iterdir()):
-        if path.is_file() and path.name.upper().startswith(('LICENSE', 'COPYING', 'NOTICE', 'AUTHORS', 'PATENTS')):
+        if path.is_file() and path.suffix not in ('.go', '.c', '.h', '.py') and path.name.upper().startswith(('LICENSE', 'COPYING', 'NOTICE', 'AUTHORS', 'PATENTS')):
             data = path.read_bytes()
             target = destination / identity / path.name
             target.parent.mkdir(parents=True, exist_ok=True)

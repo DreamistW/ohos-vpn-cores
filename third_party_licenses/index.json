@@ -410,10 +410,6 @@
         {
           "file": "tailscale.com/PATENTS",
           "sha256": "debc5ca73d082a6c7de743fecdba6f75deafdf9200acfbddeb8ca32d66e6e128"
-        },
-        {
-          "file": "tailscale.com/license_test.go",
-          "sha256": "6c10979d9859262305f3a9971502aca4a20d9531f71ad2fc5cf66c258d21fd1e"
         }
       ]
     },

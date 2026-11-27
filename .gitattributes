@@ -9,3 +9,8 @@ libtailscale/*.go text eol=lf
 libtailscale/upstream.lock text eol=lf
 libwireguard/*.go text eol=lf
 libwireguard/main.go text eol=crlf
+
+# Preserve original notice bytes for SHA-256 verification on every host.
+third_party_licenses/** -text
+examples/**/*.py text eol=lf
+.github/**/*.yml text eol=lf
