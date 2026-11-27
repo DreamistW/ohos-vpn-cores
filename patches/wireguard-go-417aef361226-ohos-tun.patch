@@ -1,0 +1,96 @@
+--- /dev/null
++++ b/tun/tun_openharmony.go
+@@ -0,0 +1,93 @@
++// Copyright (c) 2026 DreamistW <yume.w@outlook.com>
++// SPDX-License-Identifier: MIT
++
++//go:build openharmony
++
++package tun
++
++import (
++	"errors"
++	"io"
++	"os"
++	"sync"
++	"syscall"
++)
++
++type openHarmonyFDTUN struct {
++	file      *os.File
++	mtu       int
++	events    chan Event
++	closeOnce sync.Once
++}
++
++// NewOpenHarmonyFromFD duplicates fd and returns a raw IP TUN device. The
++// caller remains responsible for the original descriptor.
++func NewOpenHarmonyFromFD(fd, mtu int) (Device, error) {
++	if fd <= 0 || mtu < 576 || mtu > 1500 {
++		return nil, syscall.EINVAL
++	}
++	dupFD, err := syscall.Dup(fd)
++	if err != nil {
++		return nil, err
++	}
++	if err := syscall.SetNonblock(dupFD, true); err != nil {
++		syscall.Close(dupFD)
++		return nil, err
++	}
++	device := &openHarmonyFDTUN{
++		file:   os.NewFile(uintptr(dupFD), "vpn-tun"),
++		mtu:    mtu,
++		events: make(chan Event, 1),
++	}
++	device.events <- EventUp
++	return device, nil
++}
++
++func (t *openHarmonyFDTUN) File() *os.File { return t.file }
++
++// Read 按新版 slab 契约保留头尾空间，避免把 padding 当作 IP 数据交给核心。
++func (t *openHarmonyFDTUN) Read(slab []byte, packets []ReadPacket) (int, error) {
++	if len(packets) == 0 || len(slab) < 2*ReadPacketSpacing+t.mtu {
++		return 0, syscall.EINVAL
++	}
++	n, err := t.file.Read(slab[ReadPacketSpacing : len(slab)-ReadPacketSpacing])
++	if n > 0 {
++		packets[0] = ReadPacket{Offset: ReadPacketSpacing, Size: n}
++		return 1, err
++	}
++	if err != nil {
++		if errors.Is(err, os.ErrClosed) {
++			return 0, io.EOF
++		}
++		return 0, err
++	}
++	return 0, io.ErrNoProgress
++}
++
++func (t *openHarmonyFDTUN) Write(bufs [][]byte, offset int) (int, error) {
++	for i, buf := range bufs {
++		if offset < 0 || offset >= len(buf) {
++			return i, syscall.EINVAL
++		}
++		if n, err := t.file.Write(buf[offset:]); err != nil {
++			return i, err
++		} else if n != len(buf)-offset {
++			return i, io.ErrShortWrite
++		}
++	}
++	return len(bufs), nil
++}
++
++func (t *openHarmonyFDTUN) MTU() (int, error)    { return t.mtu, nil }
++func (t *openHarmonyFDTUN) Name() (string, error) { return "vpn-tun", nil }
++func (t *openHarmonyFDTUN) Events() <-chan Event  { return t.events }
++func (t *openHarmonyFDTUN) BatchSize() int        { return 1 }
++
++func (t *openHarmonyFDTUN) Close() error {
++	var err error
++	t.closeOnce.Do(func() {
++		err = t.file.Close()
++		close(t.events)
++	})
++	return err
++}

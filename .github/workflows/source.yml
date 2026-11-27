@@ -1,0 +1,12 @@
+name: Public source checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/audit-public.py
+      - run: python3 -m py_compile scripts/*.py examples/harmonyos/install.py
+      - run: for file in scripts/*.sh; do bash -n "$file"; done

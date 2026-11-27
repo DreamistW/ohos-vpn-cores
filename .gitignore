@@ -1,0 +1,7 @@
+.cache/
+dist/
+__pycache__/
+*.so
+*.hap
+*.p12
+*.p7b

@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.5)
+project(VpnCoreConsumer)
+set(CMAKE_CXX_STANDARD 17)
+add_library(vpncore SHARED IMPORTED)
+set_target_properties(vpncore PROPERTIES IMPORTED_LOCATION ${CMAKE_CURRENT_SOURCE_DIR}/../../../libs/${OHOS_ARCH}/libvpncore.so)
+add_library(consumer SHARED consumer.cpp)
+target_include_directories(consumer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(consumer PUBLIC vpncore libace_napi.z.so)

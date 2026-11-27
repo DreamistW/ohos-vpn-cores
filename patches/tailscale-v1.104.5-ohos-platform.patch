@@ -1,0 +1,757 @@
+--- a/control/controlclient/direct.go
++++ b/control/controlclient/direct.go
+@@ -20,6 +20,7 @@
+ 	"math/rand/v2"
+ 	"net"
+ 	"net/http"
++	"net/http/httptrace"
+ 	"net/netip"
+ 	"os"
+ 	"reflect"
+@@ -673,7 +674,9 @@
+ 
+ 	c.logf("doLogin(regen=%v, hasUrl=%v)", regen, opt.URL != "")
+ 	if serverKey.IsZero() {
+-		keys, err := loadServerPubKeys(ctx, c.httpc, c.serverURL)
++		keyCtx, keyDone := ohosRequestTrace(ctx, c.logf, "key")
++		keys, err := loadServerPubKeys(keyCtx, c.httpc, c.serverURL)
++		keyDone(err == nil)
+ 		if err != nil && c.interceptedDial != nil && c.interceptedDial.Load() {
+ 			c.health.SetUnhealthy(macOSScreenTime, nil)
+ 		} else {
+@@ -814,7 +817,8 @@
+ 	if err != nil {
+ 		return regen, opt.URL, nil, err
+ 	}
+-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(bodyData))
++	requestCtx, requestDone := ohosRequestTrace(ctx, c.logf, "register")
++	req, err := http.NewRequestWithContext(requestCtx, "POST", url, bytes.NewReader(bodyData))
+ 	if err != nil {
+ 		return regen, opt.URL, nil, err
+ 	}
+@@ -822,6 +826,7 @@
+ 	ts2021.AddLBHeader(req, request.NodeKey)
+ 
+ 	res, err := httpc.Do(req)
++	requestDone(err == nil)
+ 	if err != nil {
+ 		return regen, opt.URL, nil, fmt.Errorf("register request: %w", err)
+ 	}
+@@ -1190,13 +1195,15 @@
+ 		}
+ 	}()
+ 
+-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(bodyData))
++	requestCtx, requestDone := ohosRequestTrace(ctx, c.logf, "map")
++	req, err := http.NewRequestWithContext(requestCtx, "POST", url, bytes.NewReader(bodyData))
+ 	if err != nil {
+ 		return err
+ 	}
+ 	ts2021.AddLBHeader(req, nodeKey)
+ 
+ 	res, err := httpc.Do(req)
++	requestDone(err == nil)
+ 	if err != nil {
+ 		vlogf("netmap: Do: %v", err)
+ 		return err
+@@ -2006,3 +2013,32 @@
+ 	metricSetDNS      = clientmetric.NewCounter("controlclient_setdns")
+ 	metricSetDNSError = clientmetric.NewCounter("controlclient_setdns_error")
+ )
++
++// ohosRequestTrace records only fixed categories and numeric timings. No URLs,
++// DNS names, addresses, headers, certificates or error strings are logged.
++var ohosRequestSequence atomic.Uint64
++
++func ohosRequestTrace(ctx context.Context, logf logger.Logf, kind string) (context.Context, func(bool)) {
++	if !runtime.IsOpenharmony { return ctx, func(bool) {} }
++	started := time.Now()
++	id := ohosRequestSequence.Add(1)
++	var count atomic.Uint32
++	emit := func(stage string, ok bool) {
++		if count.Add(1) <= 128 {
++			logf("ohos-http|request=%d|kind=%s|stage=%s|elapsed_ms=%d|ok=%t", id, kind, stage, time.Since(started).Milliseconds(), ok)
++		}
++	}
++	emit("begin", true)
++	trace := &httptrace.ClientTrace{
++		DNSStart: func(httptrace.DNSStartInfo) { emit("dns-start", true) },
++		DNSDone: func(info httptrace.DNSDoneInfo) { emit("dns-done", info.Err == nil) },
++		ConnectStart: func(string, string) { emit("tcp-start", true) },
++		ConnectDone: func(_, _ string, err error) { emit("tcp-done", err == nil) },
++		TLSHandshakeStart: func() { emit("tls-start", true) },
++		TLSHandshakeDone: func(_ tls.ConnectionState, err error) { emit("tls-done", err == nil) },
++		GotConn: func(info httptrace.GotConnInfo) { emit("connection", true); if info.Reused { emit("reused", true) } },
++		WroteRequest: func(info httptrace.WroteRequestInfo) { emit("written", info.Err == nil) },
++		GotFirstResponseByte: func() { emit("first-byte", true) },
++	}
++	return httptrace.WithClientTrace(ctx, trace), func(ok bool) { emit("headers", ok) }
++}
+--- a/ipn/ipnlocal/local.go
++++ b/ipn/ipnlocal/local.go
+@@ -243,6 +243,8 @@
+ // into LocalBackend to advance the state machine, and advancing the
+ // state machine generates events back out to zero or more components.
+ type LocalBackend struct {
++	// ohosControlMapReady is guarded by mu and reset with the control client.
++	ohosControlMapReady bool
+ 	// Elements that are thread-safe or constant after construction.
+ 	ctx         context.Context         // canceled by [LocalBackend.Shutdown]
+ 	ctxCancel   context.CancelCauseFunc // cancels ctx
+@@ -1514,6 +1516,7 @@
+ 		s.Version = version.Long()
+ 		s.TUN = !b.sys.IsNetstack()
+ 		s.BackendState = b.state.String()
++		s.OHOSControlMapReady = b.ohosControlMapReady
+ 		s.AuthURL = b.authURL
+ 		if prefs := b.pm.CurrentPrefs(); prefs.Valid() && prefs.AutoUpdate().Check {
+ 			s.ClientVersion = b.lastClientVersion
+@@ -2055,6 +2058,7 @@
+ 			oldPeers = cn.Peers()
+ 		}
+ 		b.setNetMapLocked(st.NetMap)
++		b.ohosControlMapReady = c != nil && !st.NetMap.Cached
+ 		b.updateFilterLocked(prefs.View())
+ 	}
+ 
+@@ -7025,6 +7029,7 @@
+ // b.mu must be held.
+ func (b *LocalBackend) setControlClientLocked(cc controlclient.Client) {
+ 	b.cc = cc
++	b.ohosControlMapReady = false
+ 	b.ccAuto, _ = cc.(*controlclient.Auto)
+ 	b.ignoreControlClientUpdates.Store(cc == nil)
+ 
+--- a/ipn/ipnlocal/node_backend.go
++++ b/ipn/ipnlocal/node_backend.go
+@@ -1624,7 +1624,13 @@
+ 			} else {
+ 				// If no default global resolvers with the override
+ 				// are configured, configure the exit node's resolver.
+-				addDefault([]*dnstype.Resolver{{Addr: dohURL}})
++				// OpenHarmony exit DNS fallback: a peer can advertise
++				// exit-node DNS while its PeerAPI DoH endpoint is unavailable.
++				// Race the Tailnet-configured resolvers; the OHOS publicdns
++				// overlay upgrades AliDNS IPs to encrypted DoH first.
++				resolvers := []*dnstype.Resolver{{Addr: dohURL}}
++				resolvers = append(resolvers, nm.DNS.Resolvers...)
++				addDefault(resolvers)
+ 			}
+ 
+ 			addSplitDNSRoutes(useWithExitNodeRoutes(nm.DNS.Routes))
+--- a/ipn/ipnstate/ipnstate.go
++++ b/ipn/ipnstate/ipnstate.go
+@@ -30,6 +30,9 @@
+ 
+ // Status represents the entire state of the IPN network.
+ type Status struct {
++	// OHOSControlMapReady excludes the synthetic cached startup map and
++	// is independent of peer count (an empty tailnet is valid).
++	OHOSControlMapReady bool
+ 	// Version is the daemon's long version (see version.Long).
+ 	Version string
+ 
+--- a/net/dns/manager.go
++++ b/net/dns/manager.go
+@@ -375,7 +375,7 @@
+ 		// case where cfg is entirely zero, in which case these
+ 		// configs clear all Tailscale DNS settings.
+ 		return rcfg, ocfg, nil
+-	case cfg.hasDefaultIPResolversOnly() && !cfg.hasHostsWithoutSplitDNSRoutes():
++	case m.goos != "ohos" && cfg.hasDefaultIPResolversOnly() && !cfg.hasHostsWithoutSplitDNSRoutes():
+ 		// Trivial CorpDNS configuration, just override the OS resolver.
+ 		//
+ 		// If there are hosts (ExtraRecords) that are not covered by an existing
+--- a/net/dns/publicdns/publicdns.go
++++ b/net/dns/publicdns/publicdns.go
+@@ -25,6 +25,7 @@
+ var dohOfIP = map[netip.Addr]string{} // 8.8.8.8 => "https://..."
+ 
+ var dohIPsOfBase = map[string][]netip.Addr{}
++var dohOnlyOfIP = map[netip.Addr]bool{}
+ var populateOnce sync.Once
+ 
+ const (
+@@ -39,7 +40,7 @@
+ func DoHEndpointFromIP(ip netip.Addr) (dohBase string, dohOnly bool, ok bool) {
+ 	populateOnce.Do(populate)
+ 	if b, ok := dohOfIP[ip]; ok {
+-		return b, false, true
++		return b, dohOnlyOfIP[ip], true
+ 	}
+ 
+ 	// NextDNS DoH URLs are of the form "https://dns.nextdns.io/c3a884"
+@@ -156,6 +157,11 @@
+ 	dohIPsOfBase[base] = append(dohIPsOfBase[base], ip)
+ }
+ 
++func addDoHOnly(ipStr, base string) {
++	addDoH(ipStr, base)
++	dohOnlyOfIP[netip.MustParseAddr(ipStr)] = true
++}
++
+ const (
+ 	wikimediaDNSv4 = "185.71.138.138"
+ 	wikimediaDNSv6 = "2001:67c:930::1"
+@@ -190,6 +196,12 @@
+ 	addDoH("8.8.4.4", "https://dns.google/dns-query")
+ 	addDoH("2001:4860:4860::8888", "https://dns.google/dns-query")
+ 	addDoH("2001:4860:4860::8844", "https://dns.google/dns-query")
++
++	// Alibaba Public DNS
++	// https://alidns.com/
++	// OpenHarmony fallback DNS must not race plaintext UDP/53 after DoH.
++	addDoHOnly("223.5.5.5", "https://dns.alidns.com/dns-query")
++	addDoHOnly("223.6.6.6", "https://dns.alidns.com/dns-query")
+ 
+ 	// OpenDNS
+ 	// TODO(bradfitz): OpenDNS is unique amongst this current set in that
+--- a/net/dns/resolver/forwarder.go
++++ b/net/dns/resolver/forwarder.go
+@@ -37,6 +37,7 @@
+ 	"tailscale.com/net/netmon"
+ 	"tailscale.com/net/netx"
+ 	"tailscale.com/net/sockstats"
++	"tailscale.com/net/tsaddr"
+ 	"tailscale.com/net/tsdial"
+ 	"tailscale.com/syncs"
+ 	"tailscale.com/types/dnstype"
+@@ -615,7 +616,24 @@
+ 				if !strings.HasPrefix(netw, "tcp") {
+ 					return nil, fmt.Errorf("unexpected network %q", netw)
+ 				}
+-				return dialer(ctx, netw, addr)
++				conn, err := dialer(ctx, netw, addr)
++				if err != nil {
++					f.logf("dns doh-dial fail url=%s addr=%s err=%v", urlBase, addr, err)
++					return nil, err
++				}
++				local := ""
++				if la := conn.LocalAddr(); la != nil {
++					local = la.String()
++				}
++				via := "system"
++				if host, _, splitErr := net.SplitHostPort(local); splitErr == nil {
++					if ip, parseErr := netip.ParseAddr(host); parseErr == nil && tsaddr.IsTailscaleIP(ip) {
++						via = "netstack"
++					}
++				}
++				recordDoHDial(via, local, addr, urlBase)
++				f.logf("dns doh-dial via=%s local=%s remote=%s url=%s", via, local, addr, urlBase)
++				return conn, nil
+ 			},
+ 			TLSClientConfig: tlsConfig,
+ 		},
+@@ -681,6 +699,11 @@
+ //
+ // send expects the reply to have the same txid as txidOut.
+ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDelay) (ret []byte, err error) {
++	defer func() {
++		if err != nil {
++			f.logf("forwarder.send(%q) failed: %v", rr.name.Addr, err)
++		}
++	}()
+ 	if f.verboseFwd {
+ 		id := forwarderCount.Add(1)
+ 		domain, typ, _ := nameFromQuery(fq.packet)
+@@ -1035,6 +1058,33 @@
+ 	}
+ }
+ 
++var lastDoHDial struct {
++	mu     sync.Mutex
++	via    string
++	local  string
++	remote string
++	url    string
++}
++
++func recordDoHDial(via, local, remote, urlBase string) {
++	lastDoHDial.mu.Lock()
++	lastDoHDial.via = via
++	lastDoHDial.local = local
++	lastDoHDial.remote = remote
++	lastDoHDial.url = urlBase
++	lastDoHDial.mu.Unlock()
++}
++
++// LastDoHDial returns the most recent DoH TCP dial diagnostic.
++func LastDoHDial() string {
++	lastDoHDial.mu.Lock()
++	defer lastDoHDial.mu.Unlock()
++	if lastDoHDial.via == "" {
++		return ""
++	}
++	return fmt.Sprintf("via=%s|local=%s|remote=%s|url=%s", lastDoHDial.via, lastDoHDial.local, lastDoHDial.remote, lastDoHDial.url)
++}
++
+ func (f *forwarder) getDialerType() netx.DialFunc {
+ 	if ShouldUseRoutes(f.controlKnobs) {
+ 		return f.dialer.UserDial
+@@ -1178,6 +1228,9 @@
+ 
+ // resolvers returns the resolvers to use for domain.
+ func (f *forwarder) resolvers(domain dnsname.FQDN) []resolverAndDelay {
++	if override := f.ohosProbeResolvers(domain); len(override) > 0 {
++		return override
++	}
+ 	f.mu.Lock()
+ 	routes := f.routes
+ 	cloudHostFallback := f.cloudHostFallback
+--- /dev/null
++++ b/net/dns/resolver/ohos_probe.go
+@@ -0,0 +1,62 @@
++package resolver
++
++import (
++	"fmt"
++	"regexp"
++	"net/url"
++	"runtime"
++	"sync/atomic"
++	"time"
++
++	"tailscale.com/types/dnstype"
++	"tailscale.com/util/dnsname"
++)
++
++// ohosDNSProbe 仅覆盖一次性测试域，不改写用户或控制面的 DNS 配置。
++type ohosDNSProbe struct {
++	zone        dnsname.FQDN
++	resolver    string
++	expires     time.Time
++	initialized atomic.Bool
++}
++
++var activeOHOSDNSProbe atomic.Pointer[ohosDNSProbe]
++
++// InstallOHOSDNSProbe 用于产品 debug 专项；过期后自动恢复正常 resolver 选择。
++func InstallOHOSDNSProbe(zone, upstream string) (func() bool, error) {
++	if !runtime.IsOpenharmony || !regexp.MustCompile(`^[0-9a-f]{32}\.core-upgrade\.vpncore\.test\.$`).MatchString(zone) {
++		return nil, fmt.Errorf("invalid OHOS DNS probe scope")
++	}
++	endpoint, parseErr := url.ParseRequestURI(upstream)
++	if parseErr != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.Path != "/dns-query" {
++		return nil, fmt.Errorf("invalid explicit DNS probe upstream")
++	}
++	fqdn, err := dnsname.ToFQDN(zone)
++	if err != nil {
++		return nil, err
++	}
++	if current := activeOHOSDNSProbe.Load(); current != nil && time.Now().After(current.expires) {
++		activeOHOSDNSProbe.CompareAndSwap(current, nil)
++	}
++	probe := &ohosDNSProbe{zone: fqdn, resolver: upstream, expires: time.Now().Add(30 * time.Second)}
++	if !activeOHOSDNSProbe.CompareAndSwap(nil, probe) {
++		return nil, fmt.Errorf("another DNS probe is active")
++	}
++	return func() bool { return activeOHOSDNSProbe.CompareAndSwap(probe, nil) }, nil
++}
++
++// ohosProbeResolvers 在默认关闭时仅做一次原子读取；正常域不受探针影响。
++func (f *forwarder) ohosProbeResolvers(domain dnsname.FQDN) []resolverAndDelay {
++	probe := activeOHOSDNSProbe.Load()
++	if probe == nil || time.Now().After(probe.expires) || !probe.zone.Contains(domain) {
++		return nil
++	}
++	if probe.resolver == "https://dns.alidns.com/dns-query" && probe.initialized.CompareAndSwap(false, true) {
++		// 专项要求真实新拨号，不沿用切换出口之前的空闲 HTTPS 连接。
++		if client, ok := f.getDoHClientForResolver(&dnstype.Resolver{Addr: probe.resolver}); ok {
++			client.CloseIdleConnections()
++		}
++		recordDoHDial("", "", "", "")
++	}
++	return []resolverAndDelay{{name: &dnstype.Resolver{Addr: probe.resolver}}}
++}
+--- a/net/dnscache/dnscache.go
++++ b/net/dnscache/dnscache.go
+@@ -13,6 +13,7 @@
+ 	"fmt"
+ 	"log"
+ 	"net"
++	"net/http/httptrace"
+ 	"net/netip"
+ 	"runtime"
+ 	"strconv"
+@@ -94,7 +95,9 @@
+ 	}
+ 
+ 	// The local resolver is not available on Android.
+-	if runtime.GOOS == "android" {
++	// OHOS also needs libc's current-network resolver. PreferGo would
++	// override the OHOS toolchain default and use static /etc/resolv.conf.
++	if runtime.GOOS == "android" || runtime.IsOpenharmony {
+ 		return false
+ 	}
+ 
+@@ -244,6 +247,14 @@
+ // If err is nil, ip will be non-nil. The v6 address may be nil even
+ // with a nil error.
+ func (r *Resolver) LookupIP(ctx context.Context, host string) (ip, v6 netip.Addr, allIPs []netip.Addr, err error) {
++	// OHOS control traces include custom resolver cache and fallback latency.
++	if runtime.IsOpenharmony {
++		if trace := httptrace.ContextClientTrace(ctx); trace != nil {
++			if trace.DNSStart != nil { trace.DNSStart(httptrace.DNSStartInfo{}) }
++			if trace.DNSDone != nil { defer func() { trace.DNSDone(httptrace.DNSDoneInfo{Err: err}) }() }
++		}
++	}
++
+ 	if r.SingleHostStaticResult != nil {
+ 		if r.SingleHost != host {
+ 			return zaddr, zaddr, nil, fmt.Errorf("dnscache: unexpected hostname %q doesn't match expected %q", host, r.SingleHost)
+@@ -675,7 +686,17 @@
+ 
+ 		handshakeCtx, handshakeTimeoutCancel := context.WithTimeout(ctx, 5*time.Second)
+ 		defer handshakeTimeoutCancel()
+-		if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
++		// OHOS custom TLS handshake occurs before net/http's completed-conn check.
++		var trace *httptrace.ClientTrace
++		if runtime.IsOpenharmony { trace = httptrace.ContextClientTrace(ctx) }
++		if trace != nil && trace.TLSHandshakeStart != nil {
++			trace.TLSHandshakeStart()
++		}
++		err = tlsConn.HandshakeContext(handshakeCtx)
++		if trace != nil && trace.TLSHandshakeDone != nil {
++			trace.TLSHandshakeDone(tlsConn.ConnectionState(), err)
++		}
++		if err != nil {
+ 			tcpConn.Close()
+ 			// TODO: if err != errTLSHandshakeTimeout,
+ 			// assume it might be some captive portal or
+--- a/net/netmon/interfaces_linux.go
++++ b/net/netmon/interfaces_linux.go
+@@ -32,6 +32,21 @@
+ }
+ 
+ var procNetRouteErr atomic.Bool
++
++var openHarmonyDefaultRouteInterface atomic.Value
++
++// SetOpenHarmonyDefaultRouteInterface supplies the policy-network interface
++// selected by HarmonyOS Network Kit, which is not visible through Linux route
++// tables or interface flags.
++func SetOpenHarmonyDefaultRouteInterface(name string) error {
++	if _, err := net.InterfaceByName(name); err != nil {
++		return err
++	}
++	openHarmonyDefaultRouteInterface.Store(name)
++	// Network Kit also reports property changes on the same interface.
++	notifyOpenHarmonyNetworkChange()
++	return nil
++}
+ 
+ /*
+ Parse 10.0.0.1 out of:
+@@ -149,7 +164,50 @@
+ 	// as a fallback for weird environments where netlink might be
+ 	// banned but /proc/net/route is emulated (e.g. stuff like
+ 	// Cloud Run?).
+-	return defaultRouteFromNetlink()
++	d, err = defaultRouteFromNetlink()
++	if err == nil {
++		return d, nil
++	}
++	// HarmonyOS exposes application traffic through policy routing. Its
++	// sandboxed /proc/net/route has no 0/0 entry and route netlink access is
++	// denied, even though ordinary sockets have working Internet access.
++	// Prefer the physical interface so netmon can report connectivity.
++	if iface, fallbackErr := harmonyOSDefaultRouteInterface(); fallbackErr == nil {
++		d.InterfaceName = iface.Name
++		d.InterfaceIndex = iface.Index
++		return d, nil
++	}
++	return d, err
++}
++
++func harmonyOSDefaultRouteInterface() (*net.Interface, error) {
++	if preferred, ok := openHarmonyDefaultRouteInterface.Load().(string); ok && preferred != "" {
++		if iface, err := net.InterfaceByName(preferred); err == nil {
++			return iface, nil
++		}
++	}
++	for _, name := range []string{"wlan0", "rmnet0", "rmnet_data0", "eth0"} {
++		iface, err := net.InterfaceByName(name)
++		if err == nil && iface.Flags&net.FlagUp != 0 {
++			return iface, nil
++		}
++	}
++	ifaces, err := net.Interfaces()
++	if err != nil {
++		return nil, err
++	}
++	for i := range ifaces {
++		iface := &ifaces[i]
++		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 ||
++			strings.HasPrefix(iface.Name, "tailscale") || strings.HasPrefix(iface.Name, "wg") ||
++			strings.HasPrefix(iface.Name, "WVMBr") || strings.HasPrefix(iface.Name, "chba") {
++			continue
++		}
++		if addrs, _ := iface.Addrs(); len(addrs) > 0 {
++			return iface, nil
++		}
++	}
++	return nil, errNoDefaultRoute
+ }
+ 
+ func defaultRouteFromNetlink() (d DefaultRouteDetails, err error) {
+--- a/net/netmon/netmon.go
++++ b/net/netmon/netmon.go
+@@ -596,7 +596,13 @@
+ 		if msg.ignore() {
+ 			continue
+ 		}
+-		m.Poll()
++		if runtime.IsOpenharmony {
++			// Network Kit properties include DNS, which State.Equal cannot see.
++			// Preserve the existing debounce and minor/major delta semantics.
++			m.InjectEvent()
++		} else {
++			m.Poll()
++		}
+ 	}
+ }
+ 
+--- a/net/netmon/netmon_linux.go
++++ b/net/netmon/netmon_linux.go
+@@ -6,8 +6,11 @@
+ package netmon
+ 
+ import (
++	"errors"
+ 	"net"
+ 	"net/netip"
++	"runtime"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/jsimonetti/rtnetlink"
+@@ -27,6 +30,62 @@
+ type unspecifiedMessage struct{}
+ 
+ func (unspecifiedMessage) ignore() bool { return false }
++
++// openHarmonyMon waits for Network Kit to report a policy-network change.
++// HarmonyOS accepts NETLINK_ROUTE subscriptions but does not deliver the
++// WLAN/cellular events needed by magicsock, while repeated interface snapshots
++// leak sockets in the current OHOS Go runtime.
++type openHarmonyMon struct {
++	closeOnce sync.Once
++	events    chan struct{}
++	stop      chan struct{}
++}
++
++var openHarmonyMonitors = struct {
++	sync.Mutex
++	active map[*openHarmonyMon]struct{}
++}{active: make(map[*openHarmonyMon]struct{})}
++
++func newOpenHarmonyMon() *openHarmonyMon {
++	m := &openHarmonyMon{
++		events: make(chan struct{}, 1),
++		stop:   make(chan struct{}),
++	}
++	openHarmonyMonitors.Lock()
++	openHarmonyMonitors.active[m] = struct{}{}
++	openHarmonyMonitors.Unlock()
++	return m
++}
++
++func (m *openHarmonyMon) Close() error {
++	m.closeOnce.Do(func() {
++		openHarmonyMonitors.Lock()
++		delete(openHarmonyMonitors.active, m)
++		openHarmonyMonitors.Unlock()
++		close(m.stop)
++	})
++	return nil
++}
++
++func (m *openHarmonyMon) Receive() (message, error) {
++	select {
++	case <-m.events:
++		return unspecifiedMessage{}, nil
++	case <-m.stop:
++		return nil, errors.New("stopped")
++	}
++}
++
++func notifyOpenHarmonyNetworkChange() {
++	openHarmonyMonitors.Lock()
++	defer openHarmonyMonitors.Unlock()
++	for m := range openHarmonyMonitors.active {
++		select {
++		case m.events <- struct{}{}:
++		default:
++		}
++	}
++}
+ 
+ // RuleDeleted reports that one of Tailscale's policy routing rules
+ // was deleted.
+@@ -57,6 +116,12 @@
+ }
+ 
+ func newOSMon(bus *eventbus.Bus, logf logger.Logf, m *Monitor) (osMon, error) {
++	// Network Kit supplies policy-network changes that HarmonyOS does not expose
++	// through route netlink. Avoid periodic snapshots: OHOS Go leaks sockets.
++	// The event monitor below is woken by SetOpenHarmonyDefaultRouteInterface.
++	if runtime.GOOS == "openharmony" {
++		return newOpenHarmonyMon(), nil
++	}
+ 	conn, err := netlink.Dial(unix.NETLINK_ROUTE, &netlink.Config{
+ 		// Routes get us most of the events of interest, but we need
+ 		// address as well to cover things like DHCP deciding to give
+--- a/net/tsdial/tsdial.go
++++ b/net/tsdial/tsdial.go
+@@ -66,6 +66,11 @@
+ // Before use, SetNetMon should be called with a netmon.Monitor.
+ type Dialer struct {
+ 	Logf logger.Logf
++	// ForceNetstackForPeerAPI routes peer API connections through netstack.
++	// Mobile VPN extensions that protect their process from the system VPN
++	// require this so exit-node DNS DoH can still reach its Tailnet peer.
++	ForceNetstackForPeerAPI bool
++
+ 	// UseNetstackForIP if non-nil is whether NetstackDialTCP (if
+ 	// it's non-nil) should be used to dial the provided IP.
+ 	UseNetstackForIP func(netip.Addr) bool
+@@ -699,7 +704,8 @@
+ 	if err != nil {
+ 		return nil, fmt.Errorf("peerAPI dial requires ip:port, not name resolution: %w", err)
+ 	}
+-	if d.UseNetstackForIP != nil && d.UseNetstackForIP(ipp.Addr()) {
++	if d.ForceNetstackForPeerAPI ||
++		(d.UseNetstackForIP != nil && d.UseNetstackForIP(ipp.Addr())) {
+ 		if d.NetstackDialTCP == nil {
+ 			return nil, errors.New("Dialer not initialized correctly")
+ 		}
+--- a/tsnet/tsnet.go
++++ b/tsnet/tsnet.go
+@@ -334,6 +334,22 @@
+ 	// This field must be set before calling Start.
+ 	Tun tun.Device
+ 
++	// TunFD optionally supplies an externally-created TUN file descriptor for
++	// mobile VPN APIs. Values <= 0 keep tsnet's normal application-local mode.
++	// The engine duplicates the descriptor and owns the duplicate after Start.
++	TunFD int
++
++	// TunMTU is used with TunFD and defaults to 1400 when invalid or unset.
++	TunMTU int
++
++	// AcceptRoutes enables control-plane-approved subnet routes. Mobile VPN
++	// callers must also install the corresponding routes on their system TUN.
++	AcceptRoutes bool
++
++	// ExitNodeIP selects an approved exit node for default-route traffic.
++	// Mobile VPN callers must also install IPv4 and IPv6 default routes.
++	ExitNodeIP netip.Addr
++
+ 	initOnce            sync.Once
+ 	initErr             error
+ 	lb                  *ipnlocal.LocalBackend
+@@ -895,6 +911,8 @@
+ 	s.dialer.SetBus(sys.Bus.Get())
+ 	eng, err := wgengine.NewUserspaceEngine(tsLogf, wgengine.Config{
+ 		Tun:           s.Tun,
++		TunFD:         s.TunFD,
++		TunMTU:        s.TunMTU,
+ 		EventBus:      sys.Bus.Get(),
+ 		ListenPort:    s.Port,
+ 		NetMon:        s.netMon,
+@@ -919,7 +937,7 @@
+ 	}
+ 	sys.Tun.Get().Start()
+ 	sys.Set(ns)
+-	if s.Tun == nil {
++	if s.Tun == nil && s.TunFD <= 0 {
+ 		// Only process packets in netstack when using the default fake TUN.
+ 		// When a TUN is provided, let packets flow through it instead.
+ 		ns.ProcessLocalIPs = true
+@@ -927,6 +945,7 @@
+ 	} else {
+ 		// When using a TUN, check gVisor for registered endpoints to handle
+ 		// packets for tsnet listeners and outbound connection replies.
++		s.dialer.ForceNetstackForPeerAPI = s.TunFD > 0
+ 		ns.CheckLocalTransportEndpoints = true
+ 	}
+ 	ns.GetTCPHandlerForFlow = s.getTCPHandlerForFlow
+@@ -934,8 +953,19 @@
+ 	s.netstack = ns
+ 	s.dialer.UseNetstackForIP = func(ip netip.Addr) bool {
+ 		// s.lb is assigned below, before any dials can happen.
+-		_, ok := s.lb.PeerForIP(ip)
+-		return ok
++		if _, ok := s.lb.PeerForIP(ip); ok {
++			return true
++		}
++		// HarmonyOS VPN extensions call protectProcessNet(), so system
++		// sockets bypass the TUN. AliDNS fallback DoH must still go
++		// through netstack so DNS egress uses the selected exit node.
++		if s.TunFD > 0 {
++			switch ip.Unmap().String() {
++			case "223.5.5.5", "223.6.6.6":
++				return true
++			}
++		}
++		return false
+ 	}
+ 	s.dialer.NetstackDialTCP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+ 		// Note: don't just return ns.DialContextTCP or we'll return
+@@ -993,6 +1023,8 @@
+ 	prefs.WantRunning = true
+ 	prefs.ControlURL = s.getControlURL()
+ 	prefs.RunWebClient = s.RunWebClient
++	prefs.RouteAll = s.AcceptRoutes
++	prefs.ExitNodeIP = s.ExitNodeIP
+ 	prefs.AdvertiseTags = s.AdvertiseTags
+ 	authKey, err := s.resolveAuthKey()
+ 	if err != nil {
+--- a/wgengine/userspace.go
++++ b/wgengine/userspace.go
+@@ -178,6 +178,12 @@
+ 	// If nil, a fake Device that does nothing is used.
+ 	Tun tun.Device
+ 
++	// TunFD and TunMTU describe an externally-created mobile VPN TUN. TunFD is
++	// used only when Tun is nil. The engine duplicates and owns the descriptor.
++	// Values <= 0 disable this path.
++	TunFD  int
++	TunMTU int
++
+ 	// IsTAP is whether Tun is actually a TAP (Layer 2) device that'll
+ 	// require ethernet headers.
+ 	IsTAP bool
+@@ -319,6 +325,17 @@
+ 		return nil, errors.New("NewUserspaceEngine: opts.Metrics is required, please pass a *usermetric.Registry")
+ 	}
+ 
++	if conf.Tun == nil && conf.TunFD > 0 {
++		mtu := conf.TunMTU
++		if mtu < 576 || mtu > 1500 {
++			mtu = 1400
++		}
++		var err error
++		conf.Tun, err = tun.NewOpenHarmonyFromFD(conf.TunFD, mtu)
++		if err != nil {
++			return nil, fmt.Errorf("creating fd-backed TUN: %w", err)
++		}
++	}
+ 	if conf.Tun == nil {
+ 		logf("[v1] using fake (no-op) tun device")
+ 		conf.Tun = tstun.NewFake()
+@@ -412,7 +429,13 @@
+ 	conf.Dialer.SetTUNName(tunName)
+ 	conf.Dialer.SetNetMon(e.netMon)
+ 	conf.Dialer.SetBus(e.eventBus)
+-	e.dns = dns.NewManager(logf, conf.DNS, e.health, conf.Dialer, fwdDNSLinkSelector{e, tunName}, conf.ControlKnobs, runtime.GOOS, e.eventBus)
++	dnsOS := runtime.GOOS
++	if conf.TunFD > 0 {
++		// HarmonyOS points its VPN resolver at quad-100, while the Go OS
++		// configurator is intentionally a no-op. Keep default resolvers in-proxy.
++		dnsOS = "ohos"
++	}
++	e.dns = dns.NewManager(logf, conf.DNS, e.health, conf.Dialer, fwdDNSLinkSelector{e, tunName}, conf.ControlKnobs, dnsOS, e.eventBus)
+ 
+ 	// TODO: there's probably a better place for this
+ 	sockstats.SetNetMon(e.netMon)

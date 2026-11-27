@@ -1,0 +1,11 @@
+scripts/*.py text eol=lf
+scripts/*.sh text eol=lf
+patches/*.json text eol=lf
+patches/*.patch text eol=lf -whitespace
+go/*.go text eol=lf
+go/go.mod text eol=crlf
+go/main.go text eol=crlf
+libtailscale/*.go text eol=lf
+libtailscale/upstream.lock text eol=lf
+libwireguard/*.go text eol=lf
+libwireguard/main.go text eol=crlf
