@@ -1,0 +1,411 @@
+//go:build openharmony
+
+// Copyright (c) 2026 DreamistW <yume.w@outlook.com>
+// SPDX-License-Identifier: MIT
+
+package main
+
+/*
+#include <errno.h>
+*/
+import "C"
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/tailscale/wireguard-go/device"
+	wgtun "github.com/tailscale/wireguard-go/tun"
+)
+
+// multiProbeConfig 只服务 G0 产品探针；密钥不进入状态输出。
+type multiProbeConfig struct {
+	ID            string `json:"id"`
+	Address       string `json:"address"`
+	PrivateKey    string `json:"privateKey"`
+	PeerPublicKey string `json:"peerPublicKey"`
+	PresharedKey  string `json:"presharedKey"`
+	Endpoint      string `json:"endpoint"`
+	AllowedIPs    string `json:"allowedIps"`
+	Metric        uint32 `json:"metric"`
+	CreatedOrder  uint64 `json:"createdOrder"`
+	Keepalive     uint16 `json:"keepalive"`
+	AdaptSources  bool   `json:"adaptSources"`
+}
+
+// multiProbeTunnel 持有独立设备与队列；故障不改变冻结路由归属。
+type multiProbeTunnel struct {
+	id             string
+	address        netip.Addr
+	device         *device.Device
+	queue          *muxQueue
+	sourceMatches  atomic.Uint64
+	sourceMismatch atomic.Uint64
+	dropped        atomic.Uint64
+	delivered      atomic.Uint64
+	adapted        atomic.Uint64
+	nat            *muxNAT
+}
+
+// multiProbeManager 是唯一系统 TUN 的所有者，仅用于确认多地址转发的前置能力。
+type multiProbeManager struct {
+	raw        wgtun.Device
+	dispatcher *muxDispatcher
+	tunnels    map[string]*multiProbeTunnel
+	order      []string
+	replies    *muxQueue
+	workers    sync.WaitGroup
+	failed     atomic.Bool
+	mtu        int
+}
+
+// multiProbeMemoryTUN 将独立 WG 实例接入管理器，绝不持有或关闭系统 fd。
+type multiProbeMemoryTUN struct {
+	manager *multiProbeManager
+	tunnel  *multiProbeTunnel
+	events  chan wgtun.Event
+	once    sync.Once
+}
+
+func (t *multiProbeMemoryTUN) File() *os.File             { return nil }
+func (t *multiProbeMemoryTUN) MTU() (int, error)          { return t.manager.mtu, nil }
+func (t *multiProbeMemoryTUN) Name() (string, error)      { return "wg-" + t.tunnel.id, nil }
+func (t *multiProbeMemoryTUN) Events() <-chan wgtun.Event { return t.events }
+func (t *multiProbeMemoryTUN) BatchSize() int             { return 1 }
+
+// Read 保留新版 wireguard-go 的 slab 前后空间，复制后释放队列持有的报文。
+func (t *multiProbeMemoryTUN) Read(slab []byte, packets []wgtun.ReadPacket) (int, error) {
+	if len(packets) == 0 || len(slab) < 2*wgtun.ReadPacketSpacing+t.manager.mtu {
+		return 0, os.ErrInvalid
+	}
+	p, err := t.tunnel.queue.take()
+	if err != nil {
+		return 0, io.EOF
+	}
+	defer clear(p.bytes)
+	if p.generation != 1 || len(p.bytes) > t.manager.mtu {
+		return 0, os.ErrInvalid
+	}
+	copy(slab[wgtun.ReadPacketSpacing:], p.bytes)
+	packets[0] = wgtun.ReadPacket{Offset: wgtun.ReadPacketSpacing, Size: len(p.bytes)}
+	return 1, nil
+}
+
+// Write 合流前验证客户端地址；平台写入仅由管理器的唯一 writer 执行。
+func (t *multiProbeMemoryTUN) Write(buffers [][]byte, offset int) (int, error) {
+	for i, buffer := range buffers {
+		if offset < 0 || offset >= len(buffer) {
+			return i, os.ErrInvalid
+		}
+		p := buffer[offset:]
+		_, dst, err := muxAddresses(p)
+		if err != nil || dst != t.tunnel.address {
+			t.tunnel.dropped.Add(1)
+			continue
+		}
+		if t.tunnel.nat != nil {
+			translated, translateErr := t.tunnel.nat.inbound(p)
+			if translateErr != nil {
+				t.tunnel.dropped.Add(1)
+				continue
+			}
+			err = t.manager.replies.offer(muxPacket{t.tunnel.id, 1, translated})
+			clear(translated)
+			if err != nil {
+				t.tunnel.dropped.Add(1)
+			}
+			continue
+		}
+		if err := t.manager.replies.offer(muxPacket{t.tunnel.id, 1, p}); err != nil {
+			t.tunnel.dropped.Add(1)
+		}
+	}
+	return len(buffers), nil
+}
+
+func (t *multiProbeMemoryTUN) Close() error {
+	t.once.Do(func() { t.tunnel.queue.close(); close(t.events) })
+	return nil
+}
+
+// 全局访问使用既有 WireGuard runtime mutex，与旧单隧道 ABI 互斥。
+var ohosWireGuardMultiProbe *multiProbeManager
+
+// close 先阻断所有新输入，再关闭每实例与原始 TUN 副本并等待读写退出。
+func (m *multiProbeManager) close() {
+	m.replies.close()
+	_ = m.raw.Close()
+	for _, id := range m.order {
+		t := m.tunnels[id]
+		t.queue.close()
+		if t.device != nil {
+			t.device.Close()
+		}
+	}
+	m.workers.Wait()
+}
+
+func (m *multiProbeManager) readLoop() {
+	defer m.workers.Done()
+	slab := make([]byte, 2*wgtun.ReadPacketSpacing+m.mtu)
+	packets := make([]wgtun.ReadPacket, 1)
+	for {
+		n, err := m.raw.Read(slab, packets)
+		if n > 0 {
+			p := packets[0]
+			if p.Offset < 0 || p.Size < 0 || p.Offset > len(slab) || p.Size > len(slab)-p.Offset {
+				m.failed.Store(true)
+				return
+			}
+			id, match, dispatchErr := m.dispatcher.dispatch(slab[p.Offset : p.Offset+p.Size])
+			if t := m.tunnels[id]; t != nil {
+				if match {
+					t.sourceMatches.Add(1)
+				} else {
+					t.sourceMismatch.Add(1)
+				}
+				if dispatchErr != nil {
+					t.dropped.Add(1)
+				} else if !match && t.nat != nil {
+					t.adapted.Add(1)
+				}
+			}
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed) {
+				m.failed.Store(true)
+			}
+			return
+		}
+	}
+}
+
+func (m *multiProbeManager) writeLoop() {
+	defer m.workers.Done()
+	for {
+		p, err := m.replies.take()
+		if err != nil {
+			return
+		}
+		n, writeErr := m.raw.Write([][]byte{p.bytes}, 0)
+		clear(p.bytes)
+		if writeErr != nil || n != 1 {
+			m.failed.Store(true)
+			return
+		}
+		m.tunnels[p.tunnelID].delivered.Add(1)
+	}
+}
+
+// multiProbeStatus 是严格脱敏白名单，绝不输出完整 IpcGet 或配置 JSON。
+func multiProbeStatus() string {
+	type tunnelStatus struct {
+		ID              string `json:"id"`
+		LastHandshakeAt int64  `json:"lastHandshakeAt"`
+		SourceMatches   uint64 `json:"sourceMatches"`
+		SourceMismatch  uint64 `json:"sourceMismatch"`
+		SourceAdapted   uint64 `json:"sourceAdapted"`
+		Dropped         uint64 `json:"dropped"`
+		Delivered       uint64 `json:"delivered"`
+	}
+	type report struct {
+		Running bool           `json:"running"`
+		Failed  bool           `json:"failed"`
+		Tunnels []tunnelStatus `json:"tunnels"`
+	}
+	r := report{Tunnels: []tunnelStatus{}}
+	if m := ohosWireGuardMultiProbe; m != nil {
+		r.Running = true
+		r.Failed = m.failed.Load()
+		for _, id := range m.order {
+			t := m.tunnels[id]
+			last := int64(0)
+			if ipc, err := t.device.IpcGet(); err == nil {
+				for _, line := range strings.Split(ipc, "\n") {
+					if value, ok := strings.CutPrefix(line, "last_handshake_time_sec="); ok {
+						last, _ = strconv.ParseInt(value, 10, 64)
+					}
+				}
+			}
+			r.Tunnels = append(r.Tunnels, tunnelStatus{id, last * 1000, t.sourceMatches.Load(), t.sourceMismatch.Load(), t.adapted.Load(), t.dropped.Load(), t.delivered.Load()})
+		}
+	}
+	encoded, _ := json.Marshal(r)
+	return string(encoded)
+}
+
+// startMultiProbe 在 reader 启动前验证全部输入；失败释放所有已创建设备。
+func startMultiProbe(fd, mtu int, configs []multiProbeConfig) (result *multiProbeManager, err error) {
+	if len(configs) < 2 || len(configs) > 16 {
+		return nil, errors.New("invalid tunnel count")
+	}
+	routes := []muxRoute{}
+	targets := []muxTarget{}
+	m := &multiProbeManager{mtu: mtu, tunnels: make(map[string]*multiProbeTunnel)}
+	for _, c := range configs {
+		if len(c.ID) < 1 || len(c.ID) > 32 {
+			return nil, errors.New("invalid tunnel ID")
+		}
+		for _, r := range c.ID {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+				return nil, errors.New("invalid tunnel ID")
+			}
+		}
+		address, e := netip.ParsePrefix(c.Address)
+		if e != nil {
+			return nil, e
+		}
+		queue, _ := newMuxQueue(64)
+		m.tunnels[c.ID] = &multiProbeTunnel{id: c.ID, address: address.Addr(), queue: queue}
+		if c.AdaptSources {
+			m.tunnels[c.ID].nat, err = newMuxNAT(address.Addr(), 4096)
+			if err != nil {
+				return nil, err
+			}
+		}
+		m.order = append(m.order, c.ID)
+		targets = append(targets, muxTarget{c.ID, 1, address.Addr(), queue})
+		prefixes, e := normalizeWireGuardAllowedIPs(c.AllowedIPs)
+		if e != nil {
+			return nil, e
+		}
+		for _, p := range prefixes {
+			prefix, _ := netip.ParsePrefix(p)
+			routes = append(routes, muxRoute{prefix, c.ID, c.Metric, c.CreatedOrder})
+		}
+	}
+	m.dispatcher, err = newMuxDispatcher(routes, targets)
+	if err != nil {
+		return nil, err
+	}
+	m.dispatcher.adapt = func(target muxTarget, packet []byte) ([]byte, error) {
+		t := m.tunnels[target.id]
+		if t.nat != nil {
+			return t.nat.outbound(packet)
+		}
+		source, _, parseErr := muxAddresses(packet)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if source != target.address {
+			return nil, errors.New("source adaptation required")
+		}
+		return append([]byte(nil), packet...), nil
+	}
+	m.raw, err = wgtun.NewOpenHarmonyFromFD(fd, mtu)
+	if err != nil {
+		return nil, err
+	}
+	m.replies, _ = newMuxQueue(128)
+	defer func() {
+		if err != nil {
+			m.close()
+		}
+	}()
+	for _, c := range configs {
+		private, e := wireGuardKeyHex(c.PrivateKey, "private", false)
+		if e != nil {
+			return nil, e
+		}
+		public, e := wireGuardKeyHex(c.PeerPublicKey, "public", false)
+		if e != nil {
+			return nil, e
+		}
+		psk, e := wireGuardKeyHex(c.PresharedKey, "psk", true)
+		if e != nil {
+			return nil, e
+		}
+		endpoint, e := normalizeWireGuardEndpoint(c.Endpoint)
+		if e != nil {
+			return nil, e
+		}
+		t := m.tunnels[c.ID]
+		memory := &multiProbeMemoryTUN{manager: m, tunnel: t, events: make(chan wgtun.Event, 1)}
+		memory.events <- wgtun.EventUp
+		t.device = device.NewDevice(memory, newOHOSWireGuardBind(), &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf})
+		configuration := fmt.Sprintf("private_key=%s\nreplace_peers=true\npublic_key=%s\npreshared_key=%s\nendpoint=%s\nreplace_allowed_ips=true\n", private, public, psk, endpoint)
+		prefixes, _ := normalizeWireGuardAllowedIPs(c.AllowedIPs)
+		for _, p := range prefixes {
+			configuration += "allowed_ip=" + p + "\n"
+		}
+		configuration += fmt.Sprintf("persistent_keepalive_interval=%d\n\n", c.Keepalive)
+		if err = t.device.IpcSet(configuration); err != nil {
+			return nil, err
+		}
+		if err = t.device.Up(); err != nil {
+			return nil, err
+		}
+	}
+	m.workers.Add(2)
+	go m.readLoop()
+	go m.writeLoop()
+	return m, nil
+}
+
+//export TsnetWireGuardMultiProbeStart
+func TsnetWireGuardMultiProbeStart(fd C.int, mtu C.int, input *C.char, buf *C.char, buflen C.size_t) C.int {
+	ohosWireGuardRuntime.mu.Lock()
+	defer ohosWireGuardRuntime.mu.Unlock()
+	if ohosWireGuardRuntime.device != nil || ohosWireGuardMultiProbe != nil {
+		return C.EBUSY
+	}
+	if input == nil {
+		return C.EINVAL
+	}
+	raw := C.GoString(input)
+	if len(raw) > 65536 {
+		return C.EINVAL
+	}
+	var configs []multiProbeConfig
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&configs); err != nil {
+		return C.EINVAL
+	}
+	if decoder.Decode(new(interface{})) != io.EOF {
+		return C.EINVAL
+	}
+	defer func() {
+		for i := range configs {
+			configs[i].PrivateKey = ""
+			configs[i].PresharedKey = ""
+		}
+	}()
+	m, err := startMultiProbe(int(fd), int(mtu), configs)
+	if err != nil {
+		return C.EINVAL
+	}
+	ohosWireGuardMultiProbe = m
+	if result := copyCString(buf, buflen, multiProbeStatus()); result != 0 {
+		m.close()
+		ohosWireGuardMultiProbe = nil
+		return result
+	}
+	return 0
+}
+
+//export TsnetWireGuardMultiProbeStatus
+func TsnetWireGuardMultiProbeStatus(buf *C.char, buflen C.size_t) C.int {
+	ohosWireGuardRuntime.mu.Lock()
+	defer ohosWireGuardRuntime.mu.Unlock()
+	return copyCString(buf, buflen, multiProbeStatus())
+}
+
+//export TsnetWireGuardMultiProbeStop
+func TsnetWireGuardMultiProbeStop() C.int {
+	ohosWireGuardRuntime.mu.Lock()
+	defer ohosWireGuardRuntime.mu.Unlock()
+	if m := ohosWireGuardMultiProbe; m != nil {
+		m.close()
+		ohosWireGuardMultiProbe = nil
+	}
+	return 0
+}

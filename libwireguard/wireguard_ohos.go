@@ -568,7 +568,7 @@ func TsnetWireGuardStart(tunFD C.int, mtu C.int, privateKey *C.char, peerPublicK
 	buf *C.char, buflen C.size_t) C.int {
 	ohosWireGuardRuntime.mu.Lock()
 	defer ohosWireGuardRuntime.mu.Unlock()
-	if ohosWireGuardRuntime.device != nil {
+	if ohosWireGuardRuntime.device != nil || ohosWireGuardMultiProbe != nil {
 		return copyCString(buf, buflen, "running=false|detail=WireGuard engine is already running")
 	}
 	if int(tunFD) <= 0 || int(mtu) < 576 || int(mtu) > 1500 || int(keepalive) < 0 || int(keepalive) > 65535 {

@@ -21,4 +21,12 @@ for source in (core / 'go').glob('*.go'):
 text = (core / 'libwireguard/wireguard_ohos.go').read_text(encoding='utf-8')
 text = text.replace('var vpnCoreBuildID = "unlocked"', '')
 (target / 'vpncore_wireguard.go').write_text(text, encoding='utf-8', newline='\n')
+# 多隧道纯逻辑与平台适配仍装配进同一个 main package，不引入第二个 Go runtime。
+# 专用输出前缀归装配器所有，切换源码后不能让已删除的旧实现残留参与构建。
+for stale in target.glob('vpncore_wireguard_*.go'):
+    stale.unlink()
+for source in sorted((core / 'libwireguard').glob('wireguard_*.go')):
+    if source.name == 'wireguard_ohos.go' or source.name.endswith('_test.go'):
+        continue
+    (target / ('vpncore_' + source.name)).write_bytes(source.read_bytes())
 (target / 'exports_ohos.go').write_bytes((core / 'libtailscale/exports_ohos.go').read_bytes())

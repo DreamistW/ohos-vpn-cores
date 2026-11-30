@@ -23,6 +23,18 @@ bash scripts/build-core-ohos.sh "$CORE_SOURCE_WORK/source"
 
 ## WireGuard C ABI 调用示例
 
+### 多实例架构探针
+
+`TsnetWireGuardMultiProbeStart` / `TsnetWireGuardMultiProbeStatus` / `TsnetWireGuardMultiProbeStop` 是独立的架构验证接口，与旧单隧道 ABI 互斥。宿主仍须先保护扩展进程网络并创建唯一系统 TUN。探针创建多个 WireGuard 实例和有界内存队列，由单个 reader 按冻结路由分发、单个 writer 合流回包；停止只释放原 fd 的副本。
+
+输入为至少两条配置的 JSON 数组，每条包含 `id`、`address`、`privateKey`、`peerPublicKey`、`presharedKey`、`endpoint`、`allowedIps`、`metric`、`createdOrder`、`keepalive` 和 `adaptSources`。状态白名单仅返回隧道 ID、上次握手时间戳及源地址/丢弃/回包计数。调用方不得记录输入或完整 IpcGet；托管字符串的所有副本不能保证可靠擦除。
+
+`adaptSources` 显式启用每实例的有状态地址/端口映射候选。源地址原始不匹配计数继续保留，与已适配计数分开；拒绝没有出站归属的回包。当前候选只处理 TCP、UDP、ICMP echo，分片、IPv6 扩展头和 ICMP 错误包明确拒绝，不得直接作为通用 IP 转发承诺。宿主应限制此接口的输入、运行时长与测试资源，正式产品仍需补齐生命周期、恢复及数据面覆盖。
+
+主机运行 `python3 scripts/verify-wireguard-mux.py --go /path/to/native-go/bin/go`，检查实际纯逻辑源码的路由排序、队列隔离、源地址检查、映射碰撞与回包归属，并运行 race detector 和两项限时 fuzz。脚本使用本轮临时缓存，不清理既有缓存；通过不代表 HarmonyOS TUN 或真实网络验收。
+
+### 单实例接口
+
 宿主的 VPN Extension 必须先 `await connection.protectProcessNet()`，再 `await connection.create(vpnConfig)` 获取原始 TUN fd。地址、路由、Endpoint 和 Peer 公钥全部由使用者提供；仓库不携带可用账户、节点或密钥配置。
 
 ```cpp
