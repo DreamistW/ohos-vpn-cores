@@ -65,6 +65,39 @@ type multiProbeManager struct {
 	workers    sync.WaitGroup
 	failed     atomic.Bool
 	mtu        int
+	logs       multiProbeLogs
+}
+
+// multiProbeLogs 只统计日志模板出现次数，不带参数值，保证状态输出脱敏。
+type multiProbeLogs struct {
+	mu    sync.Mutex
+	count map[string]uint64
+}
+
+func (l *multiProbeLogs) init() {
+	l.count = make(map[string]uint64)
+}
+
+func (l *multiProbeLogs) add(prefix, format string) {
+	if len(format) > 120 {
+		format = format[:120]
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.count == nil {
+		l.count = make(map[string]uint64)
+	}
+	if _, exists := l.count[prefix+format]; !exists && len(l.count) >= 32 {
+		return
+	}
+	l.count[prefix+format]++
+}
+
+func (l *multiProbeLogs) logger() *device.Logger {
+	return &device.Logger{
+		Verbosef: func(format string, args ...any) { l.add("v:", format) },
+		Errorf:   func(format string, args ...any) { l.add("e:", format) },
+	}
 }
 
 // multiProbeMemoryTUN 将独立 WG 实例接入管理器，绝不持有或关闭系统 fd。
@@ -220,11 +253,20 @@ func multiProbeStatus() string {
 		Running bool           `json:"running"`
 		Failed  bool           `json:"failed"`
 		Tunnels []tunnelStatus `json:"tunnels"`
+		Logs    map[string]uint64 `json:"logs,omitempty"`
 	}
 	r := report{Tunnels: []tunnelStatus{}}
 	if m := ohosWireGuardMultiProbe; m != nil {
 		r.Running = true
 		r.Failed = m.failed.Load()
+		m.logs.mu.Lock()
+		if len(m.logs.count) > 0 {
+			r.Logs = make(map[string]uint64, len(m.logs.count))
+			for key, value := range m.logs.count {
+				r.Logs[key] = value
+			}
+		}
+		m.logs.mu.Unlock()
 		for _, id := range m.order {
 			t := m.tunnels[id]
 			last := int64(0)
@@ -330,7 +372,7 @@ func startMultiProbe(fd, mtu int, configs []multiProbeConfig) (result *multiProb
 		t := m.tunnels[c.ID]
 		memory := &multiProbeMemoryTUN{manager: m, tunnel: t, events: make(chan wgtun.Event, 1)}
 		memory.events <- wgtun.EventUp
-		t.device = device.NewDevice(memory, newOHOSWireGuardBind(), &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf})
+		t.device = device.NewDevice(memory, newOHOSWireGuardBind(), m.logs.logger())
 		configuration := fmt.Sprintf("private_key=%s\nreplace_peers=true\npublic_key=%s\npreshared_key=%s\nendpoint=%s\nreplace_allowed_ips=true\n", private, public, psk, endpoint)
 		prefixes, _ := normalizeWireGuardAllowedIPs(c.AllowedIPs)
 		for _, p := range prefixes {
