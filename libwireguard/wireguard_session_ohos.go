@@ -49,6 +49,7 @@ func sessionStart(fd, mtu int, configs []multiProbeConfig) (*sessionRuntime, err
 			CreatedOrder:  c.CreatedOrder,
 			Keepalive:     c.Keepalive,
 			AdaptSources:  c.AdaptSources,
+			DNSDomains:    c.DNSDomains,
 		})
 	}
 	state := newSessionManager()

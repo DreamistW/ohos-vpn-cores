@@ -41,6 +41,8 @@ type multiProbeConfig struct {
 	CreatedOrder  uint64 `json:"createdOrder"`
 	Keepalive     uint16 `json:"keepalive"`
 	AdaptSources  bool   `json:"adaptSources"`
+	// DNSDomains 是该隧道承担的域名后缀（逗号分隔），由 DNS 转发器使用。
+	DNSDomains    string `json:"dnsDomains"`
 }
 
 // multiProbeTunnel 持有独立设备与队列；故障不改变冻结路由归属。

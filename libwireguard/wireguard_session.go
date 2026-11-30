@@ -42,6 +42,7 @@ type sessionTunnelConfig struct {
 	CreatedOrder  uint64 `json:"createdOrder"`
 	Keepalive     uint16 `json:"keepalive"`
 	AdaptSources  bool   `json:"adaptSources"`
+	DNSDomains    string `json:"dnsDomains"`
 }
 
 // sessionPhase 与 ArkTS 监督器使用同一套阶段名，避免两处语义漂移。
