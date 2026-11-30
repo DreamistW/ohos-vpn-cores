@@ -509,11 +509,15 @@ func natRewriteFirstFragment(packet []byte, info natInfo, source bool, address n
 		checksumOffset = info.offset + 2
 	}
 	pairs := make([][2]uint16, 0, addrWords+1)
-	for i := 0; i < addrWords; i++ {
-		pairs = append(pairs, [2]uint16{
-			binary.BigEndian.Uint16(packet[addrOffset+2*i:]),
-			binary.BigEndian.Uint16(newAddr[2*i:]),
-		})
+	// ICMPv4 校验和只覆盖 ICMP 头与数据，不含 IPv4 伪头部；地址字不得计入
+	// 增量。TCP/UDP 与 ICMPv6 的校验和覆盖源/目的地址，必须计入地址字。
+	if info.protocol != 1 {
+		for i := 0; i < addrWords; i++ {
+			pairs = append(pairs, [2]uint16{
+				binary.BigEndian.Uint16(packet[addrOffset+2*i:]),
+				binary.BigEndian.Uint16(newAddr[2*i:]),
+			})
+		}
 	}
 	oldPort := binary.BigEndian.Uint16(packet[portOffset : portOffset+2])
 	pairs = append(pairs, [2]uint16{oldPort, port})

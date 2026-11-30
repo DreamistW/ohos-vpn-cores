@@ -464,6 +464,41 @@ func TestNATIPv4FragmentRoundtrip(t *testing.T) {
 	}
 }
 
+// TestNATICMPv4FragmentChecksum ICMPv4 校验和只覆盖 ICMP 头与数据，不含
+// IPv4 伪头部；首片增量更新只能计入标识符变化，地址变化不得计入。
+func TestNATICMPv4FragmentChecksum(t *testing.T) {
+	source := netip.MustParseAddr("198.51.100.1")
+	destination := netip.MustParseAddr("192.0.2.99")
+	newSource := netip.MustParseAddr("192.0.2.50")
+	const oldID, newID = 0x1234, 0x5678
+	full := natTestIPv4Packet(source, destination, 1, oldID, 0, 64, 0x4321, true)
+	first := natTestIPv4First(full, 8)
+	info, err := natLayout(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.fragmented || info.protocol != 1 {
+		t.Fatal("bad ICMPv4 first fragment layout")
+	}
+	rewritten, err := natRewriteFirstFragment(first, info, true, newSource, newID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, _, _ := muxAddresses(rewritten); s != newSource {
+		t.Fatal("ICMPv4 fragment source not translated")
+	}
+	// 期望值仅随标识符变化；源地址改变不得影响 ICMPv4 校验和。
+	expected := natTestIPv4Packet(source, destination, 1, newID, 0, 64, 0x4321, true)
+	want := binary.BigEndian.Uint16(expected[22:24])
+	got := binary.BigEndian.Uint16(rewritten[22:24])
+	if got != want {
+		t.Fatalf("ICMPv4 fragment incremental checksum %x != %x", got, want)
+	}
+	if natChecksum(rewritten[:20]) != 0 {
+		t.Fatal("ICMPv4 fragment header checksum invalid")
+	}
+}
+
 // TestNATIPv6FragmentRoundtrip IPv6 分片头决定首片语义，非首片只改地址。
 func TestNATIPv6FragmentRoundtrip(t *testing.T) {
 	n, _ := newMuxNAT(netip.MustParseAddr("2001:db8:1::99"), 16)
