@@ -64,6 +64,8 @@ type multiProbeManager struct {
 	replies    *muxQueue
 	workers    sync.WaitGroup
 	failed     atomic.Bool
+	// dispatchDrops 统计无归属或无法解析的入站报文，用于区分分发层与回程层。
+	dispatchDrops atomic.Uint64
 	mtu        int
 	logs       multiProbeLogs
 }
@@ -210,6 +212,9 @@ func (m *multiProbeManager) readLoop() {
 				} else if !match && t.nat != nil {
 					t.adapted.Add(1)
 				}
+			} else if dispatchErr != nil {
+				// 无归属或未解析到隧道的报文单独计数，便于区分分发层与回程层故障。
+				m.dispatchDrops.Add(1)
 			}
 		}
 		if err != nil {
@@ -293,7 +298,8 @@ func startMultiProbe(fd, mtu int, configs []multiProbeConfig) (result *multiProb
 	targets := []muxTarget{}
 	m := &multiProbeManager{mtu: mtu, tunnels: make(map[string]*multiProbeTunnel)}
 	for _, c := range configs {
-		if len(c.ID) < 1 || len(c.ID) > 32 {
+		// 产品隧道 ID 是 36 字符 UUID；探针使用 t1/shape 短 ID，两者都必须通过。
+		if len(c.ID) < 1 || len(c.ID) > 64 {
 			return nil, errors.New("invalid tunnel ID")
 		}
 		for _, r := range c.ID {

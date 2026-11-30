@@ -1,12 +1,10 @@
-//go:build !openharmony
-
 // Copyright (c) 2026 DreamistW <yume.w@outlook.com>
 // SPDX-License-Identifier: MIT
 
 package main
 
-// 非 openharmony 构建只保留可在主机测试中执行的会话级契约：
-// 隧道健康状态、退避重试与批量状态快照都不依赖 cgo 或平台 fd。
+// 会话级契约（阶段、退避、批量状态）不依赖 cgo 或平台 fd，
+// 因此同时参与 openharmony 产品构建与主机测试，避免两套语义漂移。
 
 import (
 	"encoding/json"
@@ -22,6 +20,14 @@ const sessionMaxTunnels = 16
 const sessionRetryBase = time.Second
 const sessionRetryMax = time.Minute
 const sessionStartBudget = 30 * time.Second
+
+// errInvalidSessionInput 与 ABI 的 EINVAL 对齐，供严格解析拒绝尾随数据。
+var errInvalidSessionInput = errors.New("invalid session input")
+
+// sessionNowMillis 返回会话使用的统一时钟，便于 ABI 层注入毫秒时间。
+func sessionNowMillis() time.Time {
+	return time.UnixMilli(time.Now().UnixMilli())
+}
 
 // sessionTunnelConfig 是产品配置的白名单投影；私钥只在启动时使用，不进入状态。
 type sessionTunnelConfig struct {
@@ -331,6 +337,27 @@ func (m *sessionManager) summaryLocked() string {
 	default:
 		return phaseStarting
 	}
+}
+
+// tunnelHealth 是单条隧道的会话健康投影，供 ABI 层合并计数输出。
+type tunnelHealth struct {
+	Phase         string
+	Attempt       int
+	LastHandshake int64
+	LastError     string
+}
+
+// sessionSnapshot 返回当前代次与每隧道阶段，供 ABI 层组合计数输出。
+func (m *sessionManager) sessionSnapshot() (string, uint64, map[string]tunnelHealth) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	health := make(map[string]tunnelHealth, len(m.order))
+	for _, id := range m.order {
+		t := m.tunnels[id]
+		health[id] = tunnelHealth{Phase: t.phase, Attempt: t.attempt, LastHandshake: t.lastHandshake.Load(),
+			LastError: sanitizeSessionError(t.lastError)}
+	}
+	return m.summaryLocked(), m.generation, health
 }
 
 // sanitizeSessionError 只保留稳定错误码，避免原始错误文本泄漏敏感信息。
