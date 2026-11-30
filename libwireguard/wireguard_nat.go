@@ -498,6 +498,9 @@ func natRewriteFirstFragment(packet []byte, info natInfo, source bool, address n
 	portOffset := info.offset
 	if info.protocol == 1 || info.protocol == 58 {
 		portOffset += 4
+	} else if !source {
+		// 入站方向必须还原目的端口；源端口属于对端身份，保持不变。
+		portOffset += 2
 	}
 	checksumOffset := info.offset + 16
 	if info.protocol == 17 {

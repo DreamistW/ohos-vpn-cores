@@ -445,6 +445,11 @@ func TestNATIPv4FragmentRoundtrip(t *testing.T) {
 	if _, d, _ := muxAddresses(restoredFirst); d.String() != source.String() {
 		t.Fatal("fragmented reply not mapped to client")
 	}
+	// 目的端口必须还原为客户端原始端口，源端口保持对端身份。
+	replySourcePort, replyDestinationPort := natPorts(restoredFirst, 17, 20)
+	if replySourcePort != 8080 || replyDestinationPort != 1234 {
+		t.Fatalf("fragmented reply ports wrong: src=%d dst=%d", replySourcePort, replyDestinationPort)
+	}
 	restoredSecond, err := n.inbound(replySecond)
 	if err != nil {
 		t.Fatal(err)
