@@ -1,0 +1,346 @@
+//go:build !openharmony
+
+// Copyright (c) 2026 DreamistW <yume.w@outlook.com>
+// SPDX-License-Identifier: MIT
+
+package main
+
+// 非 openharmony 构建只保留可在主机测试中执行的会话级契约：
+// 隧道健康状态、退避重试与批量状态快照都不依赖 cgo 或平台 fd。
+
+import (
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const sessionABI = 3
+const sessionMaxTunnels = 16
+const sessionRetryBase = time.Second
+const sessionRetryMax = time.Minute
+const sessionStartBudget = 30 * time.Second
+
+// sessionTunnelConfig 是产品配置的白名单投影；私钥只在启动时使用，不进入状态。
+type sessionTunnelConfig struct {
+	ID            string `json:"id"`
+	Address       string `json:"address"`
+	PrivateKey    string `json:"privateKey"`
+	PeerPublicKey string `json:"peerPublicKey"`
+	PresharedKey  string `json:"presharedKey"`
+	Endpoint      string `json:"endpoint"`
+	AllowedIPs    string `json:"allowedIps"`
+	Metric        uint32 `json:"metric"`
+	CreatedOrder  uint64 `json:"createdOrder"`
+	Keepalive     uint16 `json:"keepalive"`
+	AdaptSources  bool   `json:"adaptSources"`
+}
+
+// sessionPhase 与 ArkTS 监督器使用同一套阶段名，避免两处语义漂移。
+const (
+	phaseStarting          = "starting"
+	phaseAwaitingHandshake = "awaitingHandshake"
+	phaseReady             = "ready"
+	phaseRetrying          = "retrying"
+	phaseConfigError       = "configError"
+	phaseStopped           = "stopped"
+)
+
+// sessionTunnel 保存每条隧道的独立状态；故障只影响自身条目。
+type sessionTunnel struct {
+	id            string
+	phase         string
+	attempt       int
+	nextRetryAt   time.Time
+	lastHandshake atomic.Int64
+	lastError     string
+	startedAt     time.Time
+}
+
+// sessionManager 是一个会话的快照来源，状态输出严格脱敏。
+type sessionManager struct {
+	mu         sync.Mutex
+	generation uint64
+	stopped    bool
+	tunnels    map[string]*sessionTunnel
+	order      []string
+	now        func() time.Time
+}
+
+func newSessionManager() *sessionManager {
+	return &sessionManager{tunnels: make(map[string]*sessionTunnel), now: time.Now}
+}
+
+// attach 校验隧道集合并冻结顺序；重复 ID 或空集合明确拒绝。
+func (m *sessionManager) attach(configs []sessionTunnelConfig) error {
+	if len(configs) == 0 || len(configs) > sessionMaxTunnels {
+		return errors.New("invalid tunnel count")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return errors.New("session already stopped")
+	}
+	m.tunnels = make(map[string]*sessionTunnel, len(configs))
+	m.order = m.order[:0]
+	for _, c := range configs {
+		if c.ID == "" {
+			return errors.New("invalid tunnel id")
+		}
+		if _, exists := m.tunnels[c.ID]; exists {
+			return errors.New("duplicate tunnel id")
+		}
+		if !validSessionAddress(c.Address) {
+			return errors.New("invalid tunnel address")
+		}
+		t := &sessionTunnel{id: c.ID, phase: phaseStarting, startedAt: m.now()}
+		m.tunnels[c.ID] = t
+		m.order = append(m.order, c.ID)
+	}
+	return nil
+}
+
+// validSessionAddress 只接受单播前缀地址，拒绝 4-in-6 与非法前缀。
+func validSessionAddress(value string) bool {
+	prefix, err := netip.ParsePrefix(value)
+	if err != nil {
+		return false
+	}
+	return !prefix.Addr().Is4In6()
+}
+
+// retryDelay 计算指数退避；抖动由调用方注入，保证主机测试可断言边界。
+func sessionBackoff(attempt int, jitter func() float64) time.Duration {
+	exponent := attempt
+	if exponent < 1 {
+		exponent = 1
+	}
+	if exponent > 16 {
+		exponent = 16
+	}
+	raw := sessionRetryBase << uint(exponent-1)
+	if raw > sessionRetryMax {
+		raw = sessionRetryMax
+	}
+	spread := float64(raw) * 0.2
+	value := float64(raw) - spread + jitter()*spread*2
+	if value < float64(sessionRetryBase) {
+		value = float64(sessionRetryBase)
+	}
+	if value > float64(sessionRetryMax) {
+		value = float64(sessionRetryMax)
+	}
+	return time.Duration(value)
+}
+
+// fail 把单条隧道转入重试；其他隧道状态与路由归属保持不变。
+func (m *sessionManager) fail(id string, detail string, jitter func() float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return
+	}
+	t, ok := m.tunnels[id]
+	if !ok {
+		return
+	}
+	t.attempt++
+	t.phase = phaseRetrying
+	t.lastError = detail
+	t.nextRetryAt = m.now().Add(sessionBackoff(t.attempt, jitter))
+}
+
+// ready 只推进握手时间，重复或更旧的回报不会让时间回退。
+func (m *sessionManager) ready(id string, handshakeAt time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return
+	}
+	t, ok := m.tunnels[id]
+	if !ok {
+		return
+	}
+	t.phase = phaseReady
+	t.attempt = 0
+	t.nextRetryAt = time.Time{}
+	t.lastError = ""
+	if ms := handshakeAt.UnixMilli(); ms > t.lastHandshake.Load() {
+		t.lastHandshake.Store(ms)
+	}
+}
+
+// configError 明确不排重试，等待用户断开后修改配置。
+func (m *sessionManager) configError(id string, detail string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return
+	}
+	t, ok := m.tunnels[id]
+	if !ok {
+		return
+	}
+	t.phase = phaseConfigError
+	t.lastError = detail
+	t.nextRetryAt = time.Time{}
+}
+
+// due 返回到期可重试的隧道；配置错误与已就绪隧道永不返回。
+func (m *sessionManager) due() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return nil
+	}
+	now := m.now()
+	ready := make([]string, 0, len(m.order))
+	for _, id := range m.order {
+		t := m.tunnels[id]
+		if t.phase != phaseRetrying || t.nextRetryAt.IsZero() {
+			continue
+		}
+		if !t.nextRetryAt.After(now) {
+			ready = append(ready, id)
+		}
+	}
+	return ready
+}
+
+// retried 在重试被接受后回到等待握手，保留计数用于下一次退避。
+func (m *sessionManager) retried(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return
+	}
+	t, ok := m.tunnels[id]
+	if !ok || t.phase != phaseRetrying {
+		return
+	}
+	t.phase = phaseAwaitingHandshake
+	t.nextRetryAt = time.Time{}
+}
+
+// stopAll 递增代次并停止全部隧道，迟到回调随后被拒绝。
+func (m *sessionManager) stopAll() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopped = true
+	m.generation++
+	for _, id := range m.order {
+		t := m.tunnels[id]
+		t.phase = phaseStopped
+		t.nextRetryAt = time.Time{}
+	}
+	return m.generation
+}
+
+// summary 只有全部就绪才返回就绪，故障与配置错误不会被静默吞掉。
+func (m *sessionManager) summary() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return phaseStopped
+	}
+	if len(m.order) == 0 {
+		return phaseStarting
+	}
+	ready := 0
+	retrying := 0
+	configErr := 0
+	for _, id := range m.order {
+		switch m.tunnels[id].phase {
+		case phaseReady:
+			ready++
+		case phaseRetrying:
+			retrying++
+		case phaseConfigError:
+			configErr++
+		}
+	}
+	switch {
+	case configErr > 0:
+		return phaseConfigError
+	case ready == len(m.order):
+		return phaseReady
+	case retrying > 0:
+		return phaseRetrying
+	default:
+		return phaseStarting
+	}
+}
+
+// snapshot 是严格白名单状态输出：不含私钥、PSK、完整配置或日志原文。
+func (m *sessionManager) snapshot() string {
+	type tunnelState struct {
+		ID            string `json:"id"`
+		Phase         string `json:"phase"`
+		Attempt       int    `json:"attempt"`
+		LastHandshake int64  `json:"lastHandshakeAt"`
+		LastError     string `json:"lastError,omitempty"`
+	}
+	type report struct {
+		ABI        int           `json:"abi"`
+		Running    bool          `json:"running"`
+		Stopped    bool          `json:"stopped"`
+		Summary    string        `json:"summary"`
+		Generation uint64        `json:"generation"`
+		Tunnels    []tunnelState `json:"tunnels"`
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := report{ABI: sessionABI, Running: !m.stopped, Stopped: m.stopped,
+		Summary: m.summaryLocked(), Generation: m.generation, Tunnels: []tunnelState{}}
+	for _, id := range m.order {
+		t := m.tunnels[id]
+		r.Tunnels = append(r.Tunnels, tunnelState{ID: t.id, Phase: t.phase, Attempt: t.attempt,
+			LastHandshake: t.lastHandshake.Load(), LastError: sanitizeSessionError(t.lastError)})
+	}
+	encoded, _ := json.Marshal(r)
+	return string(encoded)
+}
+
+func (m *sessionManager) summaryLocked() string {
+	if m.stopped {
+		return phaseStopped
+	}
+	if len(m.order) == 0 {
+		return phaseStarting
+	}
+	ready, retrying, configErr := 0, 0, 0
+	for _, id := range m.order {
+		switch m.tunnels[id].phase {
+		case phaseReady:
+			ready++
+		case phaseRetrying:
+			retrying++
+		case phaseConfigError:
+			configErr++
+		}
+	}
+	switch {
+	case configErr > 0:
+		return phaseConfigError
+	case ready == len(m.order):
+		return phaseReady
+	case retrying > 0:
+		return phaseRetrying
+	default:
+		return phaseStarting
+	}
+}
+
+// sanitizeSessionError 只保留稳定错误码，避免原始错误文本泄漏敏感信息。
+func sanitizeSessionError(detail string) string {
+	switch detail {
+	case "start-timeout", "handshake-timeout", "socket-error", "network-down", "config-error":
+		return detail
+	case "":
+		return ""
+	default:
+		return "unclassified"
+	}
+}

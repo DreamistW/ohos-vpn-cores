@@ -1,0 +1,192 @@
+//go:build !openharmony
+
+// Copyright (c) 2026 DreamistW <yume.w@outlook.com>
+// SPDX-License-Identifier: MIT
+
+package main
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+func fixedJitter(value float64) func() float64 {
+	return func() float64 { return value }
+}
+
+func sessionConfigs(ids ...string) []sessionTunnelConfig {
+	configs := make([]sessionTunnelConfig, 0, len(ids))
+	for i, id := range ids {
+		configs = append(configs, sessionTunnelConfig{
+			ID:      id,
+			Address: "10.99." + string(rune('1'+i)) + ".2/32",
+		})
+	}
+	return configs
+}
+
+func TestSessionAttachRejectsInvalid(t *testing.T) {
+	m := newSessionManager()
+	if err := m.attach(nil); err == nil {
+		t.Fatal("empty tunnel set accepted")
+	}
+	if err := m.attach([]sessionTunnelConfig{{ID: "a", Address: "10.0.0.2/32"},
+		{ID: "a", Address: "10.0.0.3/32"}}); err == nil {
+		t.Fatal("duplicate tunnel id accepted")
+	}
+	if err := m.attach([]sessionTunnelConfig{{ID: "", Address: "10.0.0.2/32"}}); err == nil {
+		t.Fatal("empty tunnel id accepted")
+	}
+	if err := m.attach([]sessionTunnelConfig{{ID: "a", Address: "not-an-address"}}); err == nil {
+		t.Fatal("invalid address accepted")
+	}
+	if err := m.attach(sessionConfigs("a", "b", "c")); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.summary(); got != phaseStarting {
+		t.Fatalf("summary %q, want starting", got)
+	}
+}
+
+func TestSessionReadinessRequiresAllTunnels(t *testing.T) {
+	m := newSessionManager()
+	if err := m.attach(sessionConfigs("a", "b")); err != nil {
+		t.Fatal(err)
+	}
+	m.ready("a", time.UnixMilli(1000))
+	if got := m.summary(); got != phaseStarting {
+		t.Fatalf("partial readiness reported %q", got)
+	}
+	m.ready("b", time.UnixMilli(1200))
+	if got := m.summary(); got != phaseReady {
+		t.Fatalf("summary %q, want ready", got)
+	}
+	// 更旧的握手回报不得让时间回退。
+	m.ready("a", time.UnixMilli(500))
+	snapshot := m.snapshot()
+	var report struct {
+		Tunnels []struct {
+			ID            string `json:"id"`
+			LastHandshake int64  `json:"lastHandshakeAt"`
+		} `json:"tunnels"`
+	}
+	if err := json.Unmarshal([]byte(snapshot), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Tunnels[0].LastHandshake != 1000 {
+		t.Fatalf("handshake clock regressed to %d", report.Tunnels[0].LastHandshake)
+	}
+}
+
+func TestSessionFailureIsIsolated(t *testing.T) {
+	base := time.Unix(1000, 0)
+	m := newSessionManager()
+	m.now = func() time.Time { return base }
+	if err := m.attach(sessionConfigs("a", "b", "c")); err != nil {
+		t.Fatal(err)
+	}
+	m.ready("a", base)
+	m.ready("b", base)
+	m.ready("c", base)
+	m.fail("b", "socket-error", fixedJitter(0.5))
+	if got := m.summary(); got != phaseRetrying {
+		t.Fatalf("summary %q, want retrying", got)
+	}
+	if due := m.due(); len(due) != 0 {
+		t.Fatalf("retry became due before backoff: %v", due)
+	}
+	base = base.Add(sessionRetryMax)
+	due := m.due()
+	if len(due) != 1 || due[0] != "b" {
+		t.Fatalf("due %v, want [b]", due)
+	}
+	m.retried("b")
+	if got := m.summary(); got != phaseStarting {
+		t.Fatalf("summary after retry %q", got)
+	}
+}
+
+func TestSessionBackoffBounds(t *testing.T) {
+	low := sessionBackoff(1, fixedJitter(0))
+	mid := sessionBackoff(3, fixedJitter(0.5))
+	high := sessionBackoff(30, fixedJitter(1))
+	if low < sessionRetryBase {
+		t.Fatalf("backoff %v below base", low)
+	}
+	if mid <= low {
+		t.Fatalf("backoff did not grow: %v <= %v", mid, low)
+	}
+	if high > sessionRetryMax {
+		t.Fatalf("backoff %v above cap", high)
+	}
+	if high < sessionRetryBase {
+		t.Fatalf("capped backoff %v below base", high)
+	}
+}
+
+func TestSessionConfigErrorNeverRetries(t *testing.T) {
+	m := newSessionManager()
+	if err := m.attach(sessionConfigs("a", "b")); err != nil {
+		t.Fatal(err)
+	}
+	m.ready("a", time.UnixMilli(1))
+	m.configError("b", "config-error")
+	if got := m.summary(); got != phaseConfigError {
+		t.Fatalf("summary %q, want configError", got)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if due := m.due(); len(due) != 0 {
+		t.Fatalf("config error scheduled a retry: %v", due)
+	}
+}
+
+func TestSessionStopRejectsLateCallbacks(t *testing.T) {
+	m := newSessionManager()
+	if err := m.attach(sessionConfigs("a", "b")); err != nil {
+		t.Fatal(err)
+	}
+	m.fail("a", "socket-error", fixedJitter(0.5))
+	generation := m.stopAll()
+	if generation == 0 {
+		t.Fatal("stop must advance the generation")
+	}
+	if got := m.summary(); got != phaseStopped {
+		t.Fatalf("summary %q, want stopped", got)
+	}
+	if due := m.due(); len(due) != 0 {
+		t.Fatalf("stopped session scheduled retries: %v", due)
+	}
+	m.retried("a")
+	m.ready("a", time.UnixMilli(9))
+	m.fail("b", "socket-error", fixedJitter(0.5))
+	snapshot := m.snapshot()
+	if strings.Contains(snapshot, `"phase":"ready"`) || strings.Contains(snapshot, `"phase":"retrying"`) {
+		t.Fatalf("late callbacks revived a stopped tunnel: %s", snapshot)
+	}
+}
+
+func TestSessionSnapshotRedactsSecrets(t *testing.T) {
+	m := newSessionManager()
+	configs := sessionConfigs("a", "b")
+	configs[0].PrivateKey = "kTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="
+	configs[0].PresharedKey = "pTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="
+	if err := m.attach(configs); err != nil {
+		t.Fatal(err)
+	}
+	m.fail("a", "raw socket failure with endpoint 192.0.2.1:1234", fixedJitter(0.5))
+	snapshot := m.snapshot()
+	if strings.Contains(snapshot, configs[0].PrivateKey) || strings.Contains(snapshot, configs[0].PresharedKey) {
+		t.Fatalf("snapshot leaked key material: %s", snapshot)
+	}
+	if strings.Contains(snapshot, "192.0.2.1") || strings.Contains(snapshot, "socket failure") {
+		t.Fatalf("snapshot leaked raw error text: %s", snapshot)
+	}
+	if !strings.Contains(snapshot, `"lastError":"unclassified"`) {
+		t.Fatalf("unclassified error not normalized: %s", snapshot)
+	}
+	if !strings.Contains(snapshot, `"abi":3`) {
+		t.Fatalf("snapshot missing abi: %s", snapshot)
+	}
+}
