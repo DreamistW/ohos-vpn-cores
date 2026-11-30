@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
+	"time"
 
 	"github.com/tailscale/wireguard-go/device"
 	wgtun "github.com/tailscale/wireguard-go/tun"
@@ -66,6 +68,15 @@ type multiProbeManager struct {
 	failed     atomic.Bool
 	// dispatchDrops 统计无归属或无法解析的入站报文，用于区分分发层与回程层。
 	dispatchDrops atomic.Uint64
+	// writeBackpressure 统计 TUN 写侧短暂背压次数；持续增长说明回程拥堵。
+	writeBackpressure atomic.Uint64
+	writeRetries      atomic.Uint64
+	writeDrops        atomic.Uint64
+	writeFailed       atomic.Uint64
+	writeLastErrno    atomic.Int64
+	readPackets       atomic.Uint64
+	repliesQueued     atomic.Uint64
+	repliesTaken      atomic.Uint64
 	mtu        int
 	logs       multiProbeLogs
 }
@@ -156,11 +167,15 @@ func (t *multiProbeMemoryTUN) Write(buffers [][]byte, offset int) (int, error) {
 			clear(translated)
 			if err != nil {
 				t.tunnel.dropped.Add(1)
+			} else {
+				t.manager.repliesQueued.Add(1)
 			}
 			continue
 		}
 		if err := t.manager.replies.offer(muxPacket{t.tunnel.id, 1, p}); err != nil {
 			t.tunnel.dropped.Add(1)
+		} else {
+			t.manager.repliesQueued.Add(1)
 		}
 	}
 	return len(buffers), nil
@@ -201,6 +216,8 @@ func (m *multiProbeManager) readLoop() {
 				return
 			}
 			id, match, dispatchErr := m.dispatcher.dispatch(slab[p.Offset : p.Offset+p.Size])
+			// 出站包无论来源是否匹配都要记录下来，便于区分读取、分发与回程三段。
+			m.readPackets.Add(1)
 			if t := m.tunnels[id]; t != nil {
 				if match {
 					t.sourceMatches.Add(1)
@@ -226,21 +243,96 @@ func (m *multiProbeManager) readLoop() {
 	}
 }
 
+// writeLoop 是系统 TUN 的唯一写者。TUN 的 dup fd 是非阻塞的，
+// 突发回包时 write 会返回 EAGAIN；这不是全局故障，必须短暂退避后重试，
+// 否则写回通道会永久死亡并使所有隧道同时失联。
 func (m *multiProbeManager) writeLoop() {
 	defer m.workers.Done()
+	backoff := time.Millisecond
 	for {
 		p, err := m.replies.take()
 		if err != nil {
 			return
 		}
+		// 取到即有出队义务，埋点区分"取不到"与"取到但写不进"。
+		m.repliesTaken.Add(1)
 		n, writeErr := m.raw.Write([][]byte{p.bytes}, 0)
-		clear(p.bytes)
 		if writeErr != nil || n != 1 {
+			m.writeLastErrno.Store(int64(errnoOf(writeErr)))
+			m.writeFailed.Add(1)
+			if t := m.tunnels[p.tunnelID]; t != nil {
+				t.dropped.Add(1)
+			}
+			if isRetryableWrite(writeErr) {
+				// 只有短暂背压：不丢弃、不终止写者，退避后重试同一报文。
+				m.writeRetries.Add(1)
+				time.Sleep(backoff)
+				if backoff < 20*time.Millisecond {
+					backoff *= 2
+				}
+				// 重新入队会造成乱序；这里直接在原地重试，故跳过 clear 并在成功后统一清理。
+				for attempts := 0; attempts < 200; attempts++ {
+					n, writeErr = m.raw.Write([][]byte{p.bytes}, 0)
+					if writeErr == nil && n == 1 {
+						break
+					}
+					m.writeLastErrno.Store(int64(errnoOf(writeErr)))
+					time.Sleep(backoff)
+				}
+				if writeErr != nil || n != 1 {
+					clear(p.bytes)
+					m.writeDrops.Add(1)
+					continue
+				}
+				backoff = time.Millisecond
+				clear(p.bytes)
+				if t := m.tunnels[p.tunnelID]; t != nil {
+					t.delivered.Add(1)
+				}
+				continue
+			}
+			clear(p.bytes)
+			m.writeFailed.Add(1)
 			m.failed.Store(true)
 			return
 		}
-		m.tunnels[p.tunnelID].delivered.Add(1)
+		backoff = time.Millisecond
+		clear(p.bytes)
+		if t := m.tunnels[p.tunnelID]; t != nil {
+			t.delivered.Add(1)
+		}
 	}
+}
+
+// isRetryableWrite 区分平台背压与真正的写失败。
+func isRetryableWrite(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+		return true
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return errors.Is(pathErr.Err, syscall.EAGAIN) || errors.Is(pathErr.Err, syscall.EWOULDBLOCK)
+	}
+	return false
+}
+
+// errnoOf 提取写失败的真实 errno，只进入脱敏计数，不输出报文内容。
+func errnoOf(err error) int {
+	if err == nil {
+		return 0
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return int(errno)
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && errors.As(pathErr.Err, &errno) {
+		return int(errno)
+	}
+	return -1
 }
 
 // multiProbeStatus 是严格脱敏白名单，绝不输出完整 IpcGet 或配置 JSON。

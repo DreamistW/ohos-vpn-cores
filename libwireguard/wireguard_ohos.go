@@ -46,7 +46,14 @@ static int homox_wg_udp_receive4(int fd, void *buffer, size_t length,
 	int ready = poll(&event, 1, 250);
 	if (ready == 0) return -EAGAIN;
 	if (ready < 0) return -errno;
-	if ((event.revents & POLLIN) == 0) return -EBADF;
+	if ((event.revents & POLLIN) == 0) {
+		// POLLERR/POLLHUP（如对端 ICMP 不可达）不是致命错误：
+		// 必须清除挂起错误并继续等待，否则接收例程退出后隧道永久失联。
+		int socket_error = 0;
+		socklen_t error_length = sizeof(socket_error);
+		(void)getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &error_length);
+		return -EAGAIN;
+	}
 	struct sockaddr_in source;
 	socklen_t source_length = sizeof(source);
 	ssize_t received = recvfrom(fd, buffer, length, 0,
@@ -108,7 +115,13 @@ static int homox_wg_udp_receive6(int fd, void *buffer, size_t length,
 	int ready = poll(&event, 1, 250);
 	if (ready == 0) return -EAGAIN;
 	if (ready < 0) return -errno;
-	if ((event.revents & POLLIN) == 0) return -EBADF;
+	if ((event.revents & POLLIN) == 0) {
+		// 同 IPv4：POLLERR/POLLHUP 只表示可恢复的 socket 错误。
+		int socket_error = 0;
+		socklen_t error_length = sizeof(socket_error);
+		(void)getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &error_length);
+		return -EAGAIN;
+	}
 	struct sockaddr_in6 source;
 	socklen_t source_length = sizeof(source);
 	ssize_t received = recvfrom(fd, buffer, length, 0,
@@ -345,6 +358,11 @@ func (bind *ohosWireGuardBind) receiveIPv4(slab []byte, packets []wgconn.Receive
 		if received == -int(syscall.EAGAIN) || received == -int(syscall.EINTR) {
 			continue
 		}
+		if received == -int(syscall.ECONNREFUSED) || received == -int(syscall.EHOSTUNREACH) ||
+			received == -int(syscall.ENETUNREACH) || received == -int(syscall.EBADF) {
+			// 对端 ICMP 不可达等可恢复错误：继续接收，绝不退出例程。
+			continue
+		}
 		if received < 0 {
 			return 0, syscall.Errno(-received)
 		}
@@ -375,6 +393,10 @@ func (bind *ohosWireGuardBind) receiveIPv6(slab []byte, packets []wgconn.Receive
 			C.size_t(len(slab)), (*C.uint8_t)(unsafe.Pointer(&sourceAddress[0])), &sourcePort))
 		bind.mu.RUnlock()
 		if received == -int(syscall.EAGAIN) || received == -int(syscall.EINTR) {
+			continue
+		}
+		if received == -int(syscall.ECONNREFUSED) || received == -int(syscall.EHOSTUNREACH) ||
+			received == -int(syscall.ENETUNREACH) || received == -int(syscall.EBADF) {
 			continue
 		}
 		if received < 0 {

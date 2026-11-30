@@ -143,6 +143,16 @@ func sessionStatus(s *sessionRuntime) string {
 		Summary    string        `json:"summary"`
 		Generation uint64        `json:"generation"`
 		DispatchDrops uint64     `json:"dispatchDrops"`
+		WriteBackpressure uint64 `json:"writeBackpressure"`
+		WriteRetries uint64 `json:"writeRetries"`
+		WriteDrops uint64 `json:"writeDrops"`
+		WriteLastErrno int64 `json:"writeLastErrno"`
+		ReadPackets uint64 `json:"readPackets"`
+		RepliesQueued uint64 `json:"repliesQueued"`
+		RepliesTaken uint64 `json:"repliesTaken"`
+		WriteFailed uint64 `json:"writeFailed"`
+		QueueDepth int `json:"queueDepth"`
+		QueueCapacity int `json:"queueCapacity"`
 		Tunnels    []tunnelState `json:"tunnels"`
 	}
 	r := report{ABI: sessionABIVersion, Tunnels: []tunnelState{}}
@@ -155,6 +165,18 @@ func sessionStatus(s *sessionRuntime) string {
 	r.Running = true
 	r.Failed = s.manager.failed.Load()
 	r.DispatchDrops = s.manager.dispatchDrops.Load()
+	r.WriteBackpressure = s.manager.writeBackpressure.Load()
+	r.WriteRetries = s.manager.writeRetries.Load()
+	r.WriteDrops = s.manager.writeDrops.Load()
+	r.WriteFailed = s.manager.writeFailed.Load()
+	r.WriteLastErrno = s.manager.writeLastErrno.Load()
+	r.ReadPackets = s.manager.readPackets.Load()
+	r.RepliesQueued = s.manager.repliesQueued.Load()
+	r.RepliesTaken = s.manager.repliesTaken.Load()
+	if depth, capacity := s.manager.replies.depth(); true {
+		r.QueueDepth = depth
+		r.QueueCapacity = capacity
+	}
 	r.Summary = summary
 	r.Generation = generation
 	for _, id := range s.manager.order {

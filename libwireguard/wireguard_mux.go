@@ -85,7 +85,12 @@ func (q *muxQueue) take() (muxPacket, error) {
 	}
 }
 
-// close 唤醒 reader 并清理积压报文；不关闭投递 channel，避免 send/close 竞态。
+// depth 返回当前挂起报文数与容量，用于区分"队列满"与"写者阻塞"。
+func (q *muxQueue) depth() (int, int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.packets), cap(q.packets)
+}
 func (q *muxQueue) close() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
