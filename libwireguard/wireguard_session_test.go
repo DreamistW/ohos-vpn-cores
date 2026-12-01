@@ -8,6 +8,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -273,7 +274,7 @@ func TestSessionSnapshotRedactsSecrets(t *testing.T) {
 // 透出，未知错误只报类别，json 错误按类型归类，不向 ABI 边界泄漏原文。
 func TestSessionStartFailureClassification(t *testing.T) {
 	known := []string{"invalid tunnel count", "duplicate tunnel id",
-		"endpoint must be an IP address and port", "invalid session input"}
+		"endpoint must be an IP address and port", "endpoint resolve failed", "invalid session input"}
 	for _, reason := range known {
 		if got := sessionStartFailureReason(errors.New(reason)); got != reason {
 			t.Fatalf("known reason %q mapped to %q", reason, got)
@@ -315,5 +316,154 @@ func TestSessionStartFailureClassification(t *testing.T) {
 	}
 	if errnoName(16) != "EBUSY" || errnoName(22) != "EINVAL" || errnoName(42) != "UNKNOWN" {
 		t.Fatal("errno name mapping drifted")
+	}
+}
+
+// TestParseEndpointHostPort 锁定 endpoint 拆分规则：IP 与域名统一入口，
+// 语法错误是确定性配置错误，必须立即硬失败。
+func TestParseEndpointHostPort(t *testing.T) {
+	valid := map[string]struct {
+		host string
+		port uint16
+	}{
+		"192.0.2.1:51820":     {"192.0.2.1", 51820},
+		"example.com:51820":   {"example.com", 51820},
+		"Example.COM:443":     {"Example.COM", 443},
+		"a-b.example.co:1":    {"a-b.example.co", 1},
+		"[2001:db8::1]:51820": {"2001:db8::1", 51820},
+		" wg.example.com:9 ":  {"wg.example.com", 9},
+	}
+	for input, want := range valid {
+		host, port, err := parseEndpointHostPort(input)
+		if err != nil || host != want.host || port != want.port {
+			t.Fatalf("parse %q -> (%q,%d,%v), want (%q,%d)", input, host, port, err, want.host, want.port)
+		}
+	}
+	invalid := []string{
+		"", " ", "192.0.2.1", "example.com", ":51820", "192.0.2.1:",
+		"example.com:0", "example.com:65536", "example.com:99999",
+		"example.com:abc", "example.com:-1",
+		"[1.2.3.4]:51820", "[2001:db8::1]:0", "[2001:db8::1]", "[2001:db8::1]:",
+		"[2001:db8::1%eth0]:51820", "[::ffff:1.2.3.4]:51820",
+		"::1:51820", "2001:db8::1:51820",
+		"-a.example.com", "a-.example.com", "a.-b.example.com", "ab-.example.com",
+		"example.com.", ".example.com", "a..b.example.com",
+		"例子.com:51820", "host_name.example.com:51820", "host!.example.com:51820",
+		strings.Repeat("a", 64) + ".example.com:51820",
+		strings.Repeat("a", 254) + ":51820",
+	}
+	for _, input := range invalid {
+		if _, _, err := parseEndpointHostPort(input); err == nil {
+			t.Fatalf("invalid endpoint accepted: %q", input)
+		} else if err.Error() != endpointInvalidReason {
+			t.Fatalf("endpoint %q rejected with wrong reason %q", input, err.Error())
+		}
+	}
+}
+
+// TestResolveEndpointCandidates 锁定候选排序：IPv4 优先，4-in-6 unmap，
+// 失败与超时返回 nil，不向调用方泄漏解析器错误细节。
+func TestResolveEndpointCandidates(t *testing.T) {
+	previous := sessionEndpointResolver
+	t.Cleanup(func() { sessionEndpointResolver = previous })
+	v6 := netip.MustParseAddr("2001:db8::10")
+	v4 := netip.MustParseAddr("192.0.2.1")
+	mapped := netip.AddrFrom16(netip.MustParseAddr("192.0.2.2").As16())
+	sessionEndpointResolver = func(host string) ([]netip.Addr, error) {
+		if host != "wg.example.com" {
+			return nil, errors.New("unexpected host")
+		}
+		return []netip.Addr{v6, v4, mapped}, nil
+	}
+	addrs := resolveEndpointCandidates("wg.example.com", time.Second)
+	if len(addrs) != 3 || !addrs[0].Is4() || !addrs[1].Is4() || addrs[2].Is4() {
+		t.Fatalf("candidate order not IPv4-first: %v", addrs)
+	}
+	sessionEndpointResolver = func(host string) ([]netip.Addr, error) {
+		return nil, errors.New("resolver down")
+	}
+	if addrs := resolveEndpointCandidates("wg.example.com", time.Second); addrs != nil {
+		t.Fatalf("resolver failure returned candidates: %v", addrs)
+	}
+	if addrs := resolveEndpointCandidates("wg.example.com", time.Millisecond); addrs != nil {
+		t.Fatalf("resolver timeout returned candidates: %v", addrs)
+	}
+	// 迟到的解析结果不得 panic：超时后丢弃，通道带 1 缓冲。
+	sessionEndpointResolver = func(host string) ([]netip.Addr, error) {
+		time.Sleep(50 * time.Millisecond)
+		return []netip.Addr{v4}, nil
+	}
+	if addrs := resolveEndpointCandidates("wg.example.com", time.Millisecond); addrs != nil {
+		t.Fatalf("late resolution leaked into candidates: %v", addrs)
+	}
+	time.Sleep(80 * time.Millisecond)
+}
+
+// TestResolveSessionEndpoints 锁定并发解析契约：IP 直接归一化，域名走
+// 注入解析器（IPv4 优先），失败索引为空串，语法错误硬失败。
+func TestResolveSessionEndpoints(t *testing.T) {
+	previous := sessionEndpointResolver
+	t.Cleanup(func() { sessionEndpointResolver = previous })
+	v4 := netip.MustParseAddr("192.0.2.1")
+	v6 := netip.MustParseAddr("2001:db8::10")
+	sessionEndpointResolver = func(host string) ([]netip.Addr, error) {
+		switch host {
+		case "ok.example.com":
+			return []netip.Addr{v6, v4}, nil
+		default:
+			return nil, errors.New("resolver down")
+		}
+	}
+	endpoints, err := resolveSessionEndpoints([]string{
+		"10.0.0.1:51820", "ok.example.com:51820", "down.example.com:51820",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if endpoints[0] != "10.0.0.1:51820" {
+		t.Fatalf("IP endpoint changed: %q", endpoints[0])
+	}
+	if endpoints[1] != "192.0.2.1:51820" {
+		t.Fatalf("domain endpoint did not pick IPv4: %q", endpoints[1])
+	}
+	if endpoints[2] != "" {
+		t.Fatalf("failed resolution produced an endpoint: %q", endpoints[2])
+	}
+	if _, err := resolveSessionEndpoints([]string{"10.0.0.1:51820", "bad host:1"}); err == nil ||
+		err.Error() != endpointInvalidReason {
+		t.Fatalf("syntax error not hard-failed: %v", err)
+	}
+}
+
+// TestSessionConfigErrorProjection 锁定部分成功投影：被剔除隧道的
+// configError 必须出现在按状态顺序展开的快照里，计数为空视为存活。
+func TestSessionConfigErrorProjection(t *testing.T) {
+	m := newSessionManager()
+	if err := m.attach(sessionConfigs("a", "b")); err != nil {
+		t.Fatal(err)
+	}
+	m.ready("a", time.UnixMilli(1000))
+	m.configError("b", endpointResolveFailedReason)
+	summary, generation, order, health := m.sessionSnapshot()
+	if summary != phaseConfigError || generation != 0 {
+		t.Fatalf("summary %q generation %d, want configError/0", summary, generation)
+	}
+	if len(order) != 2 || order[0] != "a" || order[1] != "b" {
+		t.Fatalf("snapshot order %v missing config error tunnel", order)
+	}
+	if health["b"].Phase != phaseConfigError || health["b"].LastError != endpointResolveFailedReason {
+		t.Fatalf("config error projection drifted: %+v", health["b"])
+	}
+	if health["a"].Phase != phaseReady {
+		t.Fatalf("ready tunnel disturbed: %+v", health["a"])
+	}
+	// configError 不受启动等待窗影响，也不进入重试队列。
+	m.markStartTimeouts(time.Now().Add(time.Hour))
+	summaryAfter, _, _, _ := m.sessionSnapshot()
+	if summaryAfter != phaseConfigError {
+		t.Fatalf("summary %q after start timeout window", summaryAfter)
+	}
+	if due := m.due(); len(due) != 0 {
+		t.Fatalf("config error scheduled retries: %v", due)
 	}
 }

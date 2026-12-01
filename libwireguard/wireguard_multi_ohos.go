@@ -384,51 +384,66 @@ func multiProbeStatus() string {
 }
 
 // startMultiProbe 在 reader 启动前验证全部输入；失败释放所有已创建设备。
-func startMultiProbe(fd, mtu int, configs []multiProbeConfig) (result *multiProbeManager, err error) {
+// endpoints 与 configs 按索引对齐，空串表示该隧道 endpoint 解析失败：
+// 隧道不创建设备、不安装路由，ID 通过 excluded 返回给会话层标记 configError；
+// 全部解析失败时无可用路由目标，整会话明确失败。
+func startMultiProbe(fd, mtu int, configs []multiProbeConfig, endpoints []string) (result *multiProbeManager, excluded []string, err error) {
 	// 单隧道产品会话合法：attach 允许 1 条，mux 分发器对单目标通用；
 	// 多探针时代的“至少两条”门槛会拒绝所有单选隧道连接。
 	if len(configs) < 1 || len(configs) > 16 {
-		return nil, errors.New("invalid tunnel count")
+		return nil, nil, errors.New("invalid tunnel count")
+	}
+	if len(endpoints) != len(configs) {
+		return nil, nil, errors.New("inconsistent endpoint input")
 	}
 	routes := []muxRoute{}
 	targets := []muxTarget{}
 	m := &multiProbeManager{mtu: mtu, tunnels: make(map[string]*multiProbeTunnel)}
-	for _, c := range configs {
+	for index, c := range configs {
 		// 产品隧道 ID 是 36 字符 UUID；探针使用 t1/shape 短 ID，两者都必须通过。
 		if len(c.ID) < 1 || len(c.ID) > 64 {
-			return nil, errors.New("invalid tunnel ID")
+			return nil, nil, errors.New("invalid tunnel ID")
 		}
 		for _, r := range c.ID {
 			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
-				return nil, errors.New("invalid tunnel ID")
+				return nil, nil, errors.New("invalid tunnel ID")
 			}
 		}
 		address, e := netip.ParsePrefix(c.Address)
 		if e != nil {
-			return nil, e
+			return nil, nil, e
+		}
+		prefixes, e := normalizeWireGuardAllowedIPs(c.AllowedIPs)
+		if e != nil {
+			return nil, nil, e
+		}
+		if endpoints[index] == "" {
+			// 解析失败的隧道仍须语法合法（上面已校验），但不进入本轮：
+			// 配置等待用户修改，路由不得黑洞进死隧道队列。
+			excluded = append(excluded, c.ID)
+			continue
 		}
 		queue, _ := newMuxQueue(64)
 		m.tunnels[c.ID] = &multiProbeTunnel{id: c.ID, address: address.Addr(), queue: queue}
 		if c.AdaptSources {
 			m.tunnels[c.ID].nat, err = newMuxNAT(address.Addr(), 4096)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		m.order = append(m.order, c.ID)
 		targets = append(targets, muxTarget{c.ID, 1, address.Addr(), queue})
-		prefixes, e := normalizeWireGuardAllowedIPs(c.AllowedIPs)
-		if e != nil {
-			return nil, e
-		}
 		for _, p := range prefixes {
 			prefix, _ := netip.ParsePrefix(p)
 			routes = append(routes, muxRoute{prefix, c.ID, c.Metric, c.CreatedOrder})
 		}
 	}
+	if len(targets) == 0 {
+		return nil, excluded, errEndpointResolveFailed
+	}
 	m.dispatcher, err = newMuxDispatcher(routes, targets)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	m.dispatcher.adapt = func(target muxTarget, packet []byte) ([]byte, error) {
 		t := m.tunnels[target.id]
@@ -446,7 +461,7 @@ func startMultiProbe(fd, mtu int, configs []multiProbeConfig) (result *multiProb
 	}
 	m.raw, err = wgtun.NewOpenHarmonyFromFD(fd, mtu)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	m.replies, _ = newMuxQueue(128)
 	defer func() {
@@ -454,44 +469,43 @@ func startMultiProbe(fd, mtu int, configs []multiProbeConfig) (result *multiProb
 			m.close()
 		}
 	}()
-	for _, c := range configs {
+	for index, c := range configs {
+		if endpoints[index] == "" {
+			continue
+		}
 		private, e := wireGuardKeyHex(c.PrivateKey, "private", false)
 		if e != nil {
-			return nil, e
+			return nil, nil, e
 		}
 		public, e := wireGuardKeyHex(c.PeerPublicKey, "public", false)
 		if e != nil {
-			return nil, e
+			return nil, nil, e
 		}
 		psk, e := wireGuardKeyHex(c.PresharedKey, "psk", true)
 		if e != nil {
-			return nil, e
-		}
-		endpoint, e := normalizeWireGuardEndpoint(c.Endpoint)
-		if e != nil {
-			return nil, e
+			return nil, nil, e
 		}
 		t := m.tunnels[c.ID]
 		memory := &multiProbeMemoryTUN{manager: m, tunnel: t, events: make(chan wgtun.Event, 1)}
 		memory.events <- wgtun.EventUp
 		t.device = device.NewDevice(memory, newOHOSWireGuardBind(), m.logs.logger())
-		configuration := fmt.Sprintf("private_key=%s\nreplace_peers=true\npublic_key=%s\npreshared_key=%s\nendpoint=%s\nreplace_allowed_ips=true\n", private, public, psk, endpoint)
+		configuration := fmt.Sprintf("private_key=%s\nreplace_peers=true\npublic_key=%s\npreshared_key=%s\nendpoint=%s\nreplace_allowed_ips=true\n", private, public, psk, endpoints[index])
 		prefixes, _ := normalizeWireGuardAllowedIPs(c.AllowedIPs)
 		for _, p := range prefixes {
 			configuration += "allowed_ip=" + p + "\n"
 		}
 		configuration += fmt.Sprintf("persistent_keepalive_interval=%d\n\n", c.Keepalive)
 		if err = t.device.IpcSet(configuration); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err = t.device.Up(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	m.workers.Add(2)
 	go m.readLoop()
 	go m.writeLoop()
-	return m, nil
+	return m, excluded, nil
 }
 
 //export TsnetWireGuardMultiProbeStart
@@ -523,10 +537,20 @@ func TsnetWireGuardMultiProbeStart(fd C.int, mtu C.int, input *C.char, buf *C.ch
 			configs[i].PresharedKey = ""
 		}
 	}()
-	m, err := startMultiProbe(int(fd), int(mtu), configs)
+	values := make([]string, len(configs))
+	for i, c := range configs {
+		values[i] = c.Endpoint
+	}
+	endpoints, resolveErr := resolveSessionEndpoints(values)
+	if resolveErr != nil {
+		return writeSessionStartFailure(buf, buflen, C.EINVAL, sessionStartFailureReason(resolveErr))
+	}
+	m, excluded, err := startMultiProbe(int(fd), int(mtu), configs, endpoints)
 	if err != nil {
 		return writeSessionStartFailure(buf, buflen, C.EINVAL, sessionStartFailureReason(err))
 	}
+	// 探针路径没有会话状态层；解析失败隧道不进入探针状态输出，仅记录日志计数。
+	_ = excluded
 	ohosWireGuardMultiProbe = m
 	if result := copyCString(buf, buflen, multiProbeStatus()); result != 0 {
 		m.close()

@@ -8,8 +8,10 @@ package main
 /*
 #include <arpa/inet.h>
 #include <errno.h>
+#include <netdb.h>
 #include <poll.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -148,6 +150,10 @@ static int homox_wg_udp_send6(int fd, const void *buffer, size_t length,
 static int homox_wg_udp_close(int fd) {
 	if (close(fd) != 0) return -errno;
 	return 0;
+}
+
+static void homox_wg_copy_in6(const struct sockaddr_in6 *src, uint8_t out[16]) {
+	memcpy(out, &src->sin6_addr, 16);
 }
 */
 import "C"
@@ -507,12 +513,74 @@ func wireGuardKeyHex(value, name string, optional bool) (string, error) {
 	return hex.EncodeToString(decoded), nil
 }
 
-func normalizeWireGuardEndpoint(value string) (string, error) {
-	endpoint, err := netip.ParseAddrPort(strings.TrimSpace(value))
-	if err != nil || endpoint.Port() == 0 {
-		return "", errors.New("endpoint must be an IP address and port")
+// init 注册平台解析器：libc getaddrinfo 直接使用当前网络的 DNS 配置，
+// 与 WireGuard bind 的 libc socket 同源，不引入第二套解析实现。
+func init() {
+	sessionEndpointResolver = libcResolveEndpointHost
+}
+
+// libcResolveEndpointHost 通过 getaddrinfo 解析域名（AF_UNSPEC，只接受
+// SOCK_DGRAM 可用的地址族）。失败时只返回白名单错误，不透出 gai_strerror
+// 的动态文本，也不包含域名本身。
+func libcResolveEndpointHost(host string) ([]netip.Addr, error) {
+	cHost := C.CString(host)
+	defer C.free(unsafe.Pointer(cHost))
+	var hints C.struct_addrinfo
+	C.memset(unsafe.Pointer(&hints), 0, C.size_t(unsafe.Sizeof(hints)))
+	hints.ai_family = C.AF_UNSPEC
+	hints.ai_socktype = C.SOCK_DGRAM
+	var info *C.struct_addrinfo
+	if rc := C.getaddrinfo(cHost, nil, &hints, &info); rc != 0 || info == nil {
+		return nil, errEndpointResolveFailed
 	}
-	return netip.AddrPortFrom(endpoint.Addr().Unmap(), endpoint.Port()).String(), nil
+	defer C.freeaddrinfo(info)
+	addrs := make([]netip.Addr, 0, 8)
+	for node := info; node != nil; node = node.ai_next {
+		if node.ai_addr == nil {
+			continue
+		}
+		switch node.ai_family {
+		case C.AF_INET:
+			in := (*C.struct_sockaddr_in)(unsafe.Pointer(node.ai_addr))
+			var octets [4]byte
+			binary.BigEndian.PutUint32(octets[:], uint32(in.sin_addr.s_addr))
+			addrs = append(addrs, netip.AddrFrom4(octets))
+		case C.AF_INET6:
+			in6 := (*C.struct_sockaddr_in6)(unsafe.Pointer(node.ai_addr))
+			var octets [16]byte
+			C.homox_wg_copy_in6(in6, (*C.uint8_t)(unsafe.Pointer(&octets[0])))
+			addr := netip.AddrFrom16(octets)
+			if addr.Is4In6() {
+				addr = addr.Unmap()
+			}
+			addrs = append(addrs, addr)
+		}
+		if len(addrs) >= 16 {
+			break
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, errEndpointResolveFailed
+	}
+	return addrs, nil
+}
+
+// normalizeWireGuardEndpoint 校验并归一化 endpoint：IP 字面量原样归一化，
+// 域名经平台解析器解析（IPv4 优先）后回填首个候选地址。解析失败只返回
+// 白名单错误；语法错误保持既有 "endpoint must be an IP address and port"。
+func normalizeWireGuardEndpoint(value string) (string, error) {
+	host, port, err := parseEndpointHostPort(value)
+	if err != nil {
+		return "", err
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return netip.AddrPortFrom(addr.Unmap(), port).String(), nil
+	}
+	addrs := resolveEndpointCandidates(host, endpointResolveTimeout)
+	if len(addrs) == 0 {
+		return "", errEndpointResolveFailed
+	}
+	return netip.AddrPortFrom(addrs[0], port).String(), nil
 }
 
 func normalizeWireGuardAllowedIPs(value string) ([]string, error) {

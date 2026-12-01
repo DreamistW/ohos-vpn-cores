@@ -42,6 +42,179 @@ func sessionNowMillis() time.Time {
 	return time.UnixMilli(time.Now().UnixMilli())
 }
 
+// endpointInvalidReason 与 endpointResolveFailedReason 是 endpoint 校验的
+// 两条白名单原因：前者为语法/端口错误（确定性配置错误），后者为域名解析
+// 失败（环境性错误，单隧道 configError，不拖垮其他隧道）。两者都必须是
+// 静态字符串，绝不携带域名、地址或系统错误原文。
+const (
+	endpointInvalidReason       = "endpoint must be an IP address and port"
+	endpointResolveFailedReason = "endpoint resolve failed"
+)
+
+// endpointResolveTimeout 限制单个域名的解析等待；getaddrinfo 本身无超时，
+// 超时后放弃等待，迟到的解析结果被丢弃。
+const endpointResolveTimeout = 3 * time.Second
+
+var errEndpointResolveFailed = errors.New(endpointResolveFailedReason)
+
+// sessionEndpointResolver 由平台文件注入（openharmony 下为 libc getaddrinfo）；
+// 主机测试直接赋值替换。nil 表示当前平台无可用解析器。
+var sessionEndpointResolver func(host string) ([]netip.Addr, error)
+
+// validEndpointDomain 按 RFC 1123 校验 ASCII 域名：总长 ≤253，每个标签
+// 1–63 字符，仅字母数字与内部连字符，标签不以连字符开头或结尾。
+func validEndpointDomain(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) < 1 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// parseEndpointHostPort 把 endpoint 拆成 host 与端口：IP 字面量原样返回，
+// 域名做 ASCII 语法校验；端口必须为 1–65535。括号形式仅接受 IPv6 字面量。
+func parseEndpointHostPort(value string) (string, uint16, error) {
+	value = strings.TrimSpace(value)
+	invalid := func() (string, uint16, error) { return "", 0, errors.New(endpointInvalidReason) }
+	if value == "" {
+		return invalid()
+	}
+	parsePort := func(text string) (uint16, bool) {
+		if len(text) < 1 || len(text) > 5 {
+			return 0, false
+		}
+		port := 0
+		for i := 0; i < len(text); i++ {
+			c := text[i]
+			if c < '0' || c > '9' {
+				return 0, false
+			}
+			port = port*10 + int(c-'0')
+		}
+		if port < 1 || port > 65535 {
+			return 0, false
+		}
+		return uint16(port), true
+	}
+	if strings.HasPrefix(value, "[") {
+		bracket := strings.Index(value, "]")
+		if bracket <= 1 || bracket+1 >= len(value) || value[bracket+1] != ':' {
+			return invalid()
+		}
+		host := value[1:bracket]
+		port, ok := parsePort(value[bracket+2:])
+		if !ok {
+			return invalid()
+		}
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+			return invalid()
+		}
+		return host, port, nil
+	}
+	separator := strings.LastIndex(value, ":")
+	if separator <= 0 || strings.Index(value, ":") != separator {
+		return invalid()
+	}
+	port, ok := parsePort(value[separator+1:])
+	if !ok {
+		return invalid()
+	}
+	host := value[:separator]
+	if _, err := netip.ParseAddr(host); err == nil {
+		return host, port, nil
+	}
+	if validEndpointDomain(host) {
+		return host, port, nil
+	}
+	return invalid()
+}
+
+// preferIPv4Endpoint 稳定排序候选地址：IPv4 在前（只接受真实 v4 与其
+// 4-in-6 映射的 unmap 形式），其余 IPv6 保持原相对顺序。
+func preferIPv4Endpoint(addrs []netip.Addr) []netip.Addr {
+	ordered := make([]netip.Addr, 0, len(addrs))
+	v6 := make([]netip.Addr, 0, len(addrs))
+	for _, addr := range addrs {
+		if addr.Is4In6() {
+			addr = addr.Unmap()
+		}
+		if addr.Is4() {
+			ordered = append(ordered, addr)
+		} else {
+			v6 = append(v6, addr)
+		}
+	}
+	return append(ordered, v6...)
+}
+
+// resolveEndpointCandidates 解析域名并返回 IPv4 优先的候选地址；
+// 失败、超时或无解析器时返回 nil。并发下超时只放弃等待，不取消 cgo。
+// 解析器在启动 goroutine 前捕获为局部值，避免迟到读取与测试替换竞争。
+func resolveEndpointCandidates(host string, timeout time.Duration) []netip.Addr {
+	resolver := sessionEndpointResolver
+	if resolver == nil {
+		return nil
+	}
+	type resolution struct {
+		addrs []netip.Addr
+	}
+	done := make(chan resolution, 1)
+	go func() {
+		addrs, err := resolver(host)
+		if err == nil && len(addrs) > 0 {
+			done <- resolution{addrs: preferIPv4Endpoint(addrs)}
+		}
+	}()
+	select {
+	case result := <-done:
+		return result.addrs
+	case <-time.After(timeout):
+		return nil
+	}
+}
+
+// resolveSessionEndpoints 并发解析全部 endpoint，返回按输入索引对齐的
+// "IP:端口" 归一化结果；解析失败的索引为空串，由调用方决定隧道去留。
+// 语法/端口错误是确定性配置错误，立即硬失败，不进入部分成功路径。
+func resolveSessionEndpoints(values []string) ([]string, error) {
+	endpoints := make([]string, len(values))
+	var wg sync.WaitGroup
+	for index, value := range values {
+		host, port, err := parseEndpointHostPort(value)
+		if err != nil {
+			return nil, err
+		}
+		if addr, err := netip.ParseAddr(host); err == nil {
+			endpoints[index] = netip.AddrPortFrom(addr.Unmap(), port).String()
+			continue
+		}
+		wg.Add(1)
+		go func(index int, host string, port uint16) {
+			defer wg.Done()
+			if addrs := resolveEndpointCandidates(host, endpointResolveTimeout); len(addrs) > 0 {
+				endpoints[index] = netip.AddrPortFrom(addrs[0], port).String()
+			}
+		}(index, host, port)
+	}
+	wg.Wait()
+	return endpoints, nil
+}
+
 // sessionTunnelConfig 是产品配置的白名单投影；私钥只在启动时使用，不进入状态。
 type sessionTunnelConfig struct {
 	ID            string `json:"id"`
@@ -193,7 +366,7 @@ func (m *sessionManager) ready(id string, handshakeAt time.Time) {
 }
 
 // markStartTimeouts 把超过启动等待窗仍未握手的隧道标记为 start-timeout
-//（部分成功语义）：只影响从未握手的隧道，已就绪隧道不受影响；不排重试，
+// （部分成功语义）：只影响从未握手的隧道，已就绪隧道不受影响；不排重试，
 // 之后真实握手到达即回 ready 清错。startedAt 由 attach 记录。
 func (m *sessionManager) markStartTimeouts(now time.Time) {
 	m.mu.Lock()
@@ -419,7 +592,9 @@ type tunnelHealth struct {
 }
 
 // sessionSnapshot 返回当前代次与每隧道阶段，供 ABI 层组合计数输出。
-func (m *sessionManager) sessionSnapshot() (string, uint64, map[string]tunnelHealth) {
+// 顺序包含全部已 attach 隧道：启动时因 endpoint 解析失败被剔除的隧道
+// 也必须在状态投影中出现，否则 UI 无法呈现其 configError。
+func (m *sessionManager) sessionSnapshot() (string, uint64, []string, map[string]tunnelHealth) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	health := make(map[string]tunnelHealth, len(m.order))
@@ -428,7 +603,7 @@ func (m *sessionManager) sessionSnapshot() (string, uint64, map[string]tunnelHea
 		health[id] = tunnelHealth{Phase: t.phase, Attempt: t.attempt, LastHandshake: t.lastHandshake.Load(),
 			LastError: sanitizeSessionError(t.lastError)}
 	}
-	return m.summaryLocked(), m.generation, health
+	return m.summaryLocked(), m.generation, append([]string(nil), m.order...), health
 }
 
 // sessionStartKnownReasons 白名单会话启动校验错误：全部为静态字符串，
@@ -453,6 +628,7 @@ var sessionStartKnownReasons = map[string]bool{
 	"AllowedIPs is empty":                     true,
 	"AllowedIPs must contain IP CIDRs":        true,
 	"endpoint must be an IP address and port": true,
+	"endpoint resolve failed":                 true,
 }
 
 // sessionStartFailureReason 对启动错误做稳定分类（对齐官方客户端
@@ -526,7 +702,8 @@ func sessionStartFailureJSON(code int, reason string) string {
 // sanitizeSessionError 只保留稳定错误码，避免原始错误文本泄漏敏感信息。
 func sanitizeSessionError(detail string) string {
 	switch detail {
-	case "start-timeout", "handshake-timeout", "socket-error", "network-down", "config-error":
+	case "start-timeout", "handshake-timeout", "socket-error", "network-down", "config-error",
+		"endpoint resolve failed":
 		return detail
 	case "":
 		return ""

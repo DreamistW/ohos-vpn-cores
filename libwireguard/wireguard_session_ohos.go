@@ -34,6 +34,8 @@ type sessionRuntime struct {
 var ohosWireGuardSession *sessionRuntime
 
 // sessionStart 在 reader 启动前完整校验输入，失败释放全部已创建资源。
+// 域名 endpoint 在此统一解析：语法错误硬失败；解析失败隧道被剔除并标记
+// configError（等待用户修改配置，不自动重试），其余隧道正常启动。
 func sessionStart(fd, mtu int, configs []multiProbeConfig) (*sessionRuntime, error) {
 	projected := make([]sessionTunnelConfig, 0, len(configs))
 	for _, c := range configs {
@@ -56,9 +58,20 @@ func sessionStart(fd, mtu int, configs []multiProbeConfig) (*sessionRuntime, err
 	if err := state.attach(projected); err != nil {
 		return nil, err
 	}
-	manager, err := startMultiProbe(fd, mtu, configs)
+	values := make([]string, len(configs))
+	for i, c := range configs {
+		values[i] = c.Endpoint
+	}
+	endpoints, resolveErr := resolveSessionEndpoints(values)
+	if resolveErr != nil {
+		return nil, resolveErr
+	}
+	manager, excluded, err := startMultiProbe(fd, mtu, configs, endpoints)
 	if err != nil {
 		return nil, err
+	}
+	for _, id := range excluded {
+		state.configError(id, endpointResolveFailedReason)
 	}
 	return &sessionRuntime{manager: manager, state: state}, nil
 }
@@ -166,7 +179,7 @@ func sessionStatus(s *sessionRuntime) string {
 		encoded, _ := json.Marshal(r)
 		return string(encoded)
 	}
-	summary, generation, health := s.state.sessionSnapshot()
+	summary, generation, order, health := s.state.sessionSnapshot()
 	r.Running = true
 	r.Failed = s.manager.failed.Load()
 	r.DispatchDrops = s.manager.dispatchDrops.Load()
@@ -184,20 +197,28 @@ func sessionStatus(s *sessionRuntime) string {
 	}
 	r.Summary = summary
 	r.Generation = generation
-	for _, id := range s.manager.order {
-		t := s.manager.tunnels[id]
+	for _, id := range order {
 		h, ok := health[id]
 		if !ok {
 			h.Phase = phaseStarting
 		}
-		last := t.lastHandshakeMillis()
-		if h.LastHandshake > last {
-			last = h.LastHandshake
+		last := int64(0)
+		var sourceMatches, sourceMismatch, sourceAdapted, dropped, delivered uint64
+		if t, live := s.manager.tunnels[id]; live {
+			last = t.lastHandshakeMillis()
+			if h.LastHandshake > last {
+				last = h.LastHandshake
+			}
+			sourceMatches = t.sourceMatches.Load()
+			sourceMismatch = t.sourceMismatch.Load()
+			sourceAdapted = t.adapted.Load()
+			dropped = t.dropped.Load()
+			delivered = t.delivered.Load()
 		}
 		r.Tunnels = append(r.Tunnels, tunnelState{
 			ID: id, Phase: h.Phase, Attempt: h.Attempt, LastHandshakeAt: last, LastError: h.LastError,
-			SourceMatches: t.sourceMatches.Load(), SourceMismatch: t.sourceMismatch.Load(),
-			SourceAdapted: t.adapted.Load(), Dropped: t.dropped.Load(), Delivered: t.delivered.Load(),
+			SourceMatches: sourceMatches, SourceMismatch: sourceMismatch,
+			SourceAdapted: sourceAdapted, Dropped: dropped, Delivered: delivered,
 		})
 	}
 	encoded, _ := json.Marshal(r)
