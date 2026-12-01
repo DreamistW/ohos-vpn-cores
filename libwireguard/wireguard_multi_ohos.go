@@ -385,7 +385,9 @@ func multiProbeStatus() string {
 
 // startMultiProbe 在 reader 启动前验证全部输入；失败释放所有已创建设备。
 func startMultiProbe(fd, mtu int, configs []multiProbeConfig) (result *multiProbeManager, err error) {
-	if len(configs) < 2 || len(configs) > 16 {
+	// 单隧道产品会话合法：attach 允许 1 条，mux 分发器对单目标通用；
+	// 多探针时代的“至少两条”门槛会拒绝所有单选隧道连接。
+	if len(configs) < 1 || len(configs) > 16 {
 		return nil, errors.New("invalid tunnel count")
 	}
 	routes := []muxRoute{}
