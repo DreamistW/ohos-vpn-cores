@@ -142,6 +142,46 @@ func TestSessionConfigErrorNeverRetries(t *testing.T) {
 	}
 }
 
+func TestSessionHandshakeStaleMarksTunnel(t *testing.T) {
+	m := newSessionManager()
+	if err := m.attach(sessionConfigs("a")); err != nil {
+		t.Fatal(err)
+	}
+	start := time.UnixMilli(10_000_000)
+	// 设备上报的真实握手毫秒（略早于当前时间）。
+	m.handshakeReport("a", start.Add(-5*time.Second).UnixMilli(), start)
+	if got := m.summary(); got != phaseReady {
+		t.Fatalf("summary %q, want ready", got)
+	}
+	// 阈值内的重复旧回报：不推进时钟、不改相位。
+	m.handshakeReport("a", start.Add(-5*time.Second).UnixMilli(), start.Add(60*time.Second))
+	if got := m.summary(); got != phaseReady {
+		t.Fatalf("in-window report changed phase to %q", got)
+	}
+	// 超过 sessionHandshakeStale 无新握手 → retrying + handshake-timeout，
+	// 且不进入重试队列（恢复由真实握手驱动，不由重试机械驱动）。
+	m.handshakeReport("a", 9_000_000, start.Add(181*time.Second))
+	if got := m.summary(); got != phaseRetrying {
+		t.Fatalf("stale handshake left summary %q, want retrying", got)
+	}
+	snapshot := m.snapshot()
+	if !strings.Contains(snapshot, `"phase":"retrying"`) ||
+		!strings.Contains(snapshot, `"lastError":"handshake-timeout"`) {
+		t.Fatalf("stale snapshot missing retrying/timeout: %s", snapshot)
+	}
+	if due := m.due(); len(due) != 0 {
+		t.Fatalf("stale handshake scheduled retries: %v", due)
+	}
+	// 恢复握手：回到 ready 并清除错误。
+	m.handshakeReport("a", 11_000_000, start.Add(200*time.Second))
+	if got := m.summary(); got != phaseReady {
+		t.Fatalf("recovery left summary %q, want ready", got)
+	}
+	if strings.Contains(m.snapshot(), `"lastError":"handshake-timeout"`) {
+		t.Fatal("recovery did not clear the stale error")
+	}
+}
+
 func TestSessionStopRejectsLateCallbacks(t *testing.T) {
 	m := newSessionManager()
 	if err := m.attach(sessionConfigs("a", "b")); err != nil {

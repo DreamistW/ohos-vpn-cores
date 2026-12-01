@@ -21,6 +21,11 @@ const sessionRetryBase = time.Second
 const sessionRetryMax = time.Minute
 const sessionStartBudget = 30 * time.Second
 
+// sessionHandshakeStale 是“握手丢失”判定窗口：持久 keepalive 下健康隧道的
+// 重握手间隔约为 120–180s，超过该窗口没有任何新握手视为该隧道握手失败。
+// 判定只影响状态投影，不改变路由归属；恢复握手后自动回到就绪。
+const sessionHandshakeStale = 3 * time.Minute
+
 // errInvalidSessionInput 与 ABI 的 EINVAL 对齐，供严格解析拒绝尾随数据。
 var errInvalidSessionInput = errors.New("invalid session input")
 
@@ -176,6 +181,37 @@ func (m *sessionManager) ready(id string, handshakeAt time.Time) {
 	t.lastError = ""
 	if ms := handshakeAt.UnixMilli(); ms > t.lastHandshake.Load() {
 		t.lastHandshake.Store(ms)
+	}
+}
+
+// handshakeReport 投影设备上报的真实握手毫秒：仅当时间推进才视为新握手，
+// 重复或更旧的回报不刷新时钟。已有握手且停滞超过 sessionHandshakeStale 时，
+// 该隧道转入重试态并记录 handshake-timeout（不进入重试队列，恢复即清除）；
+// 从未握手的隧道不参与停滞判定，由会话启动预算负责。
+func (m *sessionManager) handshakeReport(id string, handshakeAtMillis int64, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return
+	}
+	t, ok := m.tunnels[id]
+	if !ok {
+		return
+	}
+	if handshakeAtMillis > t.lastHandshake.Load() {
+		t.phase = phaseReady
+		t.attempt = 0
+		t.nextRetryAt = time.Time{}
+		t.lastError = ""
+		t.lastHandshake.Store(handshakeAtMillis)
+		return
+	}
+	last := t.lastHandshake.Load()
+	if last > 0 && (t.phase == phaseReady || t.phase == phaseAwaitingHandshake) &&
+		time.UnixMilli(last).Add(sessionHandshakeStale).Before(now) {
+		t.phase = phaseRetrying
+		t.lastError = "handshake-timeout"
+		t.nextRetryAt = time.Time{}
 	}
 }
 

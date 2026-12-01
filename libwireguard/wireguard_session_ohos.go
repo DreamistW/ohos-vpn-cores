@@ -108,13 +108,15 @@ func (t *multiProbeTunnel) lastHandshakeMillis() int64 {
 }
 
 // syncTunnelHealth 把运行时的握手事实投影到会话状态，不改变路由归属。
+// 投影使用设备上报的真实握手毫秒（仅推进时视为新握手），不用轮询时间伪造；
+// 握手停滞超过 sessionHandshakeStale 的隧道被标记 handshake-timeout。
 func (s *sessionRuntime) syncTunnelHealth(now time.Time) {
 	if s == nil || s.manager == nil || s.state == nil {
 		return
 	}
 	for _, id := range s.manager.order {
-		if s.manager.tunnels[id].lastHandshakeMillis() > 0 {
-			s.state.ready(id, now)
+		if ms := s.manager.tunnels[id].lastHandshakeMillis(); ms > 0 {
+			s.state.handshakeReport(id, ms, now)
 		}
 	}
 	for _, id := range s.state.due() {
