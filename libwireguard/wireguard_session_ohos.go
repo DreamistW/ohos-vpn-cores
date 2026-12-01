@@ -140,23 +140,23 @@ func sessionStatus(s *sessionRuntime) string {
 		Delivered      uint64 `json:"delivered"`
 	}
 	type report struct {
-		ABI        int           `json:"abi"`
-		Running    bool          `json:"running"`
-		Failed     bool          `json:"failed"`
-		Summary    string        `json:"summary"`
-		Generation uint64        `json:"generation"`
-		DispatchDrops uint64     `json:"dispatchDrops"`
-		WriteBackpressure uint64 `json:"writeBackpressure"`
-		WriteRetries uint64 `json:"writeRetries"`
-		WriteDrops uint64 `json:"writeDrops"`
-		WriteLastErrno int64 `json:"writeLastErrno"`
-		ReadPackets uint64 `json:"readPackets"`
-		RepliesQueued uint64 `json:"repliesQueued"`
-		RepliesTaken uint64 `json:"repliesTaken"`
-		WriteFailed uint64 `json:"writeFailed"`
-		QueueDepth int `json:"queueDepth"`
-		QueueCapacity int `json:"queueCapacity"`
-		Tunnels    []tunnelState `json:"tunnels"`
+		ABI               int           `json:"abi"`
+		Running           bool          `json:"running"`
+		Failed            bool          `json:"failed"`
+		Summary           string        `json:"summary"`
+		Generation        uint64        `json:"generation"`
+		DispatchDrops     uint64        `json:"dispatchDrops"`
+		WriteBackpressure uint64        `json:"writeBackpressure"`
+		WriteRetries      uint64        `json:"writeRetries"`
+		WriteDrops        uint64        `json:"writeDrops"`
+		WriteLastErrno    int64         `json:"writeLastErrno"`
+		ReadPackets       uint64        `json:"readPackets"`
+		RepliesQueued     uint64        `json:"repliesQueued"`
+		RepliesTaken      uint64        `json:"repliesTaken"`
+		WriteFailed       uint64        `json:"writeFailed"`
+		QueueDepth        int           `json:"queueDepth"`
+		QueueCapacity     int           `json:"queueCapacity"`
+		Tunnels           []tunnelState `json:"tunnels"`
 	}
 	r := report{ABI: sessionABIVersion, Tunnels: []tunnelState{}}
 	if s == nil || s.manager == nil || s.state == nil {
@@ -216,23 +216,30 @@ func parseSessionConfigs(raw string) ([]multiProbeConfig, error) {
 	return configs, nil
 }
 
+// writeSessionStartFailure 把白名单失败 JSON 写入输出缓冲并返回原错误码；
+// NAPI 层检测到 buf 非空即原样透传，ABI 签名与返回码语义不变。
+func writeSessionStartFailure(buf *C.char, buflen C.size_t, code C.int, reason string) C.int {
+	copyCString(buf, buflen, sessionStartFailureJSON(int(code), reason))
+	return code
+}
+
 //export TsnetWireGuardSessionStart
 func TsnetWireGuardSessionStart(fd C.int, mtu C.int, input *C.char, buf *C.char, buflen C.size_t) C.int {
 	ohosWireGuardRuntime.mu.Lock()
 	defer ohosWireGuardRuntime.mu.Unlock()
 	if ohosWireGuardRuntime.device != nil || ohosWireGuardMultiProbe != nil || ohosWireGuardSession != nil {
-		return C.EBUSY
+		return writeSessionStartFailure(buf, buflen, C.EBUSY, "session already running")
 	}
 	if input == nil {
-		return C.EINVAL
+		return writeSessionStartFailure(buf, buflen, C.EINVAL, "missing session input")
 	}
 	raw := C.GoString(input)
 	if len(raw) > 65536 {
-		return C.EINVAL
+		return writeSessionStartFailure(buf, buflen, C.EINVAL, "session input too large")
 	}
 	configs, err := parseSessionConfigs(raw)
 	if err != nil {
-		return C.EINVAL
+		return writeSessionStartFailure(buf, buflen, C.EINVAL, sessionConfigFailureReason(err))
 	}
 	defer func() {
 		for i := range configs {
@@ -242,7 +249,7 @@ func TsnetWireGuardSessionStart(fd C.int, mtu C.int, input *C.char, buf *C.char,
 	}()
 	session, err := sessionStart(int(fd), int(mtu), configs)
 	if err != nil {
-		return C.EINVAL
+		return writeSessionStartFailure(buf, buflen, C.EINVAL, sessionStartFailureReason(err))
 	}
 	ohosWireGuardSession = session
 	if result := copyCString(buf, buflen, sessionStatus(session)); result != 0 {

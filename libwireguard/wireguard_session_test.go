@@ -7,6 +7,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -228,5 +229,54 @@ func TestSessionSnapshotRedactsSecrets(t *testing.T) {
 	}
 	if !strings.Contains(snapshot, `"abi":3`) {
 		t.Fatalf("snapshot missing abi: %s", snapshot)
+	}
+}
+
+// TestSessionStartFailureClassification 锁定白名单分类：静态校验错误原样
+// 透出，未知错误只报类别，json 错误按类型归类，不向 ABI 边界泄漏原文。
+func TestSessionStartFailureClassification(t *testing.T) {
+	known := []string{"invalid tunnel count", "duplicate tunnel id",
+		"endpoint must be an IP address and port", "invalid session input"}
+	for _, reason := range known {
+		if got := sessionStartFailureReason(errors.New(reason)); got != reason {
+			t.Fatalf("known reason %q mapped to %q", reason, got)
+		}
+	}
+	if got := sessionStartFailureReason(errors.New("private must be a 32-byte base64 key")); got != "private must be a 32-byte base64 key" {
+		t.Fatalf("key format reason mapped to %q", got)
+	}
+	if got := sessionStartFailureReason(errors.New("listen udp4 :51820: cannot allocate memory")); got != "core-start-failed" {
+		t.Fatalf("runtime error leaked raw text: %q", got)
+	}
+	if got := sessionStartFailureReason(nil); got != "" {
+		t.Fatalf("nil error mapped to %q", got)
+	}
+	var broken interface{}
+	if err := json.NewDecoder(strings.NewReader(`{"a" 1}`)).Decode(&broken); err == nil {
+		t.Fatal("expected broken json")
+	} else if got := sessionConfigFailureReason(err); got != "invalid-session-json" {
+		t.Fatalf("syntax error classified as %q", got)
+	}
+	var typed map[string]int
+	if err := json.Unmarshal([]byte(`{"a":"x"}`), &typed); err == nil {
+		t.Fatal("expected type error")
+	} else if got := sessionConfigFailureReason(err); got != "invalid-session-config" {
+		t.Fatalf("type error classified as %q", got)
+	}
+	if got := sessionConfigFailureReason(errInvalidSessionInput); got != "invalid session input" {
+		t.Fatalf("trailing data classified as %q", got)
+	}
+	payload := sessionStartFailureJSON(22, "invalid tunnel count")
+	var decoded map[string]interface{}
+	if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
+		t.Fatalf("failure JSON not valid: %v", err)
+	}
+	if decoded["abi"] != float64(3) || decoded["running"] != false ||
+		decoded["code"] != float64(22) || decoded["codeName"] != "EINVAL" ||
+		decoded["error"] != "invalid tunnel count" {
+		t.Fatalf("unexpected failure payload: %s", payload)
+	}
+	if errnoName(16) != "EBUSY" || errnoName(22) != "EINVAL" || errnoName(42) != "UNKNOWN" {
+		t.Fatal("errno name mapping drifted")
 	}
 }

@@ -9,7 +9,9 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -395,6 +397,98 @@ func (m *sessionManager) sessionSnapshot() (string, uint64, map[string]tunnelHea
 			LastError: sanitizeSessionError(t.lastError)}
 	}
 	return m.summaryLocked(), m.generation, health
+}
+
+// sessionStartKnownReasons 白名单会话启动校验错误：全部为静态字符串，
+// 不含配置内容、地址或密钥材料，可安全通过 ABI 边界进入错误弹窗。
+// 新增启动期错误必须显式加入该表；未登记错误只报类别不透原文。
+var sessionStartKnownReasons = map[string]bool{
+	"invalid session input":                   true,
+	"invalid tunnel count":                    true,
+	"session already stopped":                 true,
+	"invalid tunnel id":                       true,
+	"duplicate tunnel id":                     true,
+	"invalid tunnel address":                  true,
+	"invalid tunnel ID":                       true,
+	"source adaptation required":              true,
+	"invalid packet queue capacity":           true,
+	"invalid WireGuard route":                 true,
+	"inconsistent tunnel order":               true,
+	"duplicate tunnel order":                  true,
+	"invalid WireGuard target":                true,
+	"duplicate WireGuard target":              true,
+	"route target missing":                    true,
+	"AllowedIPs is empty":                     true,
+	"AllowedIPs must contain IP CIDRs":        true,
+	"endpoint must be an IP address and port": true,
+}
+
+// sessionStartFailureReason 对启动错误做稳定分类（对齐官方客户端
+// BackendException.Reason 的做法）：白名单命中透出原因，未知错误只报类别。
+func sessionStartFailureReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := err.Error()
+	if sessionStartKnownReasons[message] {
+		return message
+	}
+	if strings.HasSuffix(message, " must be a 32-byte base64 key") {
+		return message
+	}
+	return "core-start-failed"
+}
+
+// sessionConfigFailureReason 分类会话配置解析错误：json 语法错误与
+// 未知字段错误可能携带输入衍生文本，一律按类别透出，不透原文。
+func sessionConfigFailureReason(err error) string {
+	var syntaxErr *json.SyntaxError
+	if errors.As(err, &syntaxErr) {
+		return "invalid-session-json"
+	}
+	if errors.Is(err, errInvalidSessionInput) {
+		return "invalid session input"
+	}
+	return "invalid-session-config"
+}
+
+// errnoName 映射常见启动失败 errno 的稳定名称；未知码返回 UNKNOWN。
+func errnoName(code int) string {
+	switch code {
+	case 1:
+		return "EPERM"
+	case 2:
+		return "ENOENT"
+	case 5:
+		return "EIO"
+	case 11:
+		return "EAGAIN"
+	case 12:
+		return "ENOMEM"
+	case 13:
+		return "EACCES"
+	case 16:
+		return "EBUSY"
+	case 22:
+		return "EINVAL"
+	case 28:
+		return "ENOSPC"
+	case 98:
+		return "EADDRINUSE"
+	case 99:
+		return "EADDRNOTAVAIL"
+	case 101:
+		return "ENETUNREACH"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+// sessionStartFailureJSON 组装启动失败状态 JSON：结构与成功快照一致，
+// 附带稳定 codeName 与白名单错误原因，供 NAPI 层在失败时原样返回。
+func sessionStartFailureJSON(code int, reason string) string {
+	return fmt.Sprintf(`{"abi":3,"running":false,"summary":"stopped","tunnels":[],"code":%d,"codeName":%q,"error":%q}`,
+		code, errnoName(code), reason)
 }
 
 // sanitizeSessionError 只保留稳定错误码，避免原始错误文本泄漏敏感信息。

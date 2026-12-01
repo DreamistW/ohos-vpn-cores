@@ -42,7 +42,7 @@ type multiProbeConfig struct {
 	Keepalive     uint16 `json:"keepalive"`
 	AdaptSources  bool   `json:"adaptSources"`
 	// DNSDomains 是该隧道承担的域名后缀（逗号分隔），由 DNS 转发器使用。
-	DNSDomains    string `json:"dnsDomains"`
+	DNSDomains string `json:"dnsDomains"`
 }
 
 // multiProbeTunnel 持有独立设备与队列；故障不改变冻结路由归属。
@@ -79,8 +79,8 @@ type multiProbeManager struct {
 	readPackets       atomic.Uint64
 	repliesQueued     atomic.Uint64
 	repliesTaken      atomic.Uint64
-	mtu        int
-	logs       multiProbeLogs
+	mtu               int
+	logs              multiProbeLogs
 }
 
 // multiProbeLogs 只统计日志模板出现次数，不带参数值，保证状态输出脱敏。
@@ -349,9 +349,9 @@ func multiProbeStatus() string {
 		Delivered       uint64 `json:"delivered"`
 	}
 	type report struct {
-		Running bool           `json:"running"`
-		Failed  bool           `json:"failed"`
-		Tunnels []tunnelStatus `json:"tunnels"`
+		Running bool              `json:"running"`
+		Failed  bool              `json:"failed"`
+		Tunnels []tunnelStatus    `json:"tunnels"`
 		Logs    map[string]uint64 `json:"logs,omitempty"`
 	}
 	r := report{Tunnels: []tunnelStatus{}}
@@ -499,23 +499,23 @@ func TsnetWireGuardMultiProbeStart(fd C.int, mtu C.int, input *C.char, buf *C.ch
 	ohosWireGuardRuntime.mu.Lock()
 	defer ohosWireGuardRuntime.mu.Unlock()
 	if ohosWireGuardRuntime.device != nil || ohosWireGuardMultiProbe != nil {
-		return C.EBUSY
+		return writeSessionStartFailure(buf, buflen, C.EBUSY, "session already running")
 	}
 	if input == nil {
-		return C.EINVAL
+		return writeSessionStartFailure(buf, buflen, C.EINVAL, "missing session input")
 	}
 	raw := C.GoString(input)
 	if len(raw) > 65536 {
-		return C.EINVAL
+		return writeSessionStartFailure(buf, buflen, C.EINVAL, "session input too large")
 	}
 	var configs []multiProbeConfig
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&configs); err != nil {
-		return C.EINVAL
+		return writeSessionStartFailure(buf, buflen, C.EINVAL, sessionConfigFailureReason(err))
 	}
 	if decoder.Decode(new(interface{})) != io.EOF {
-		return C.EINVAL
+		return writeSessionStartFailure(buf, buflen, C.EINVAL, "invalid session input")
 	}
 	defer func() {
 		for i := range configs {
@@ -525,7 +525,7 @@ func TsnetWireGuardMultiProbeStart(fd C.int, mtu C.int, input *C.char, buf *C.ch
 	}()
 	m, err := startMultiProbe(int(fd), int(mtu), configs)
 	if err != nil {
-		return C.EINVAL
+		return writeSessionStartFailure(buf, buflen, C.EINVAL, sessionStartFailureReason(err))
 	}
 	ohosWireGuardMultiProbe = m
 	if result := copyCString(buf, buflen, multiProbeStatus()); result != 0 {
