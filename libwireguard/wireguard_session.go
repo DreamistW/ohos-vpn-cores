@@ -28,6 +28,12 @@ const sessionStartBudget = 30 * time.Second
 // 判定只影响状态投影，不改变路由归属；恢复握手后自动回到就绪。
 const sessionHandshakeStale = 3 * time.Minute
 
+// sessionStartHandshakeTimeout 是启动等待窗：与 ArkTS 引擎的
+// HANDSHAKE_TIMEOUT_MS(15s) 对齐。窗口结束时仍未握手的隧道标记
+// start-timeout（部分成功语义：其余已就绪隧道不受影响），之后真实握手
+// 到达即回 ready 清错。
+const sessionStartHandshakeTimeout = 15 * time.Second
+
 // errInvalidSessionInput 与 ABI 的 EINVAL 对齐，供严格解析拒绝尾随数据。
 var errInvalidSessionInput = errors.New("invalid session input")
 
@@ -183,6 +189,32 @@ func (m *sessionManager) ready(id string, handshakeAt time.Time) {
 	t.lastError = ""
 	if ms := handshakeAt.UnixMilli(); ms > t.lastHandshake.Load() {
 		t.lastHandshake.Store(ms)
+	}
+}
+
+// markStartTimeouts 把超过启动等待窗仍未握手的隧道标记为 start-timeout
+//（部分成功语义）：只影响从未握手的隧道，已就绪隧道不受影响；不排重试，
+// 之后真实握手到达即回 ready 清错。startedAt 由 attach 记录。
+func (m *sessionManager) markStartTimeouts(now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return
+	}
+	for _, id := range m.order {
+		t := m.tunnels[id]
+		if t.lastHandshake.Load() != 0 || t.phase == phaseConfigError {
+			continue
+		}
+		if t.startedAt.Add(sessionStartHandshakeTimeout).After(now) {
+			continue
+		}
+		if t.phase == phaseRetrying && t.lastError == "start-timeout" {
+			continue
+		}
+		t.phase = phaseRetrying
+		t.lastError = "start-timeout"
+		t.nextRetryAt = time.Time{}
 	}
 }
 

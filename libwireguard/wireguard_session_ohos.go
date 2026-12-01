@@ -119,6 +119,8 @@ func (s *sessionRuntime) syncTunnelHealth(now time.Time) {
 			s.state.handshakeReport(id, ms, now)
 		}
 	}
+	// 启动等待窗结束仍未握手的隧道标记 start-timeout（部分成功语义）。
+	s.state.markStartTimeouts(now)
 	for _, id := range s.state.due() {
 		s.state.retried(id)
 	}

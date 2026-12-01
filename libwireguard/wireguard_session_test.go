@@ -183,6 +183,43 @@ func TestSessionHandshakeStaleMarksTunnel(t *testing.T) {
 	}
 }
 
+func TestSessionStartTimeoutMarksUnstarted(t *testing.T) {
+	m := newSessionManager()
+	base := time.UnixMilli(10_000_000)
+	m.now = func() time.Time { return base }
+	if err := m.attach(sessionConfigs("a", "b")); err != nil {
+		t.Fatal(err)
+	}
+	// a 在窗口内握手，b 始终未握手。
+	m.handshakeReport("a", base.Add(-2*time.Second).UnixMilli(), base)
+	// 窗口内：不标记。
+	m.markStartTimeouts(base.Add(sessionStartHandshakeTimeout - time.Second))
+	snapshot := m.snapshot()
+	if strings.Contains(snapshot, `"lastError":"start-timeout"`) {
+		t.Fatalf("start timeout marked inside the wait window: %s", snapshot)
+	}
+	// 窗口结束：b 标记 start-timeout，a 不受影响；不进入重试队列。
+	m.markStartTimeouts(base.Add(sessionStartHandshakeTimeout + time.Second))
+	snapshot = m.snapshot()
+	if !strings.Contains(snapshot, `"lastError":"start-timeout"`) {
+		t.Fatalf("unstarted tunnel not marked after the wait window: %s", snapshot)
+	}
+	if !strings.Contains(snapshot, `"phase":"ready"`) {
+		t.Fatalf("ready tunnel disturbed by start timeout: %s", snapshot)
+	}
+	if due := m.due(); len(due) != 0 {
+		t.Fatalf("start timeout scheduled retries: %v", due)
+	}
+	// b 之后真实握手到达即回 ready 清错。
+	m.handshakeReport("b", base.Add(time.Second).UnixMilli(), base.Add(20*time.Second))
+	if got := m.summary(); got != phaseReady {
+		t.Fatalf("late handshake did not recover: %q", got)
+	}
+	if strings.Contains(m.snapshot(), `"lastError":"start-timeout"`) {
+		t.Fatal("recovery did not clear the start-timeout error")
+	}
+}
+
 func TestSessionStopRejectsLateCallbacks(t *testing.T) {
 	m := newSessionManager()
 	if err := m.attach(sessionConfigs("a", "b")); err != nil {
