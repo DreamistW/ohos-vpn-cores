@@ -152,6 +152,11 @@ static int homox_wg_udp_close(int fd) {
 	return 0;
 }
 
+// sockaddr 中的地址已经是网络字节序，按原始字节复制供 Go 构造 IP。
+static void homox_wg_copy_in4(const struct sockaddr_in *src, uint8_t out[4]) {
+	memcpy(out, &src->sin_addr, 4);
+}
+
 static void homox_wg_copy_in6(const struct sockaddr_in6 *src, uint8_t out[16]) {
 	memcpy(out, &src->sin6_addr, 16);
 }
@@ -543,7 +548,7 @@ func libcResolveEndpointHost(host string) ([]netip.Addr, error) {
 		case C.AF_INET:
 			in := (*C.struct_sockaddr_in)(unsafe.Pointer(node.ai_addr))
 			var octets [4]byte
-			binary.BigEndian.PutUint32(octets[:], uint32(in.sin_addr.s_addr))
+			C.homox_wg_copy_in4(in, (*C.uint8_t)(unsafe.Pointer(&octets[0])))
 			addrs = append(addrs, netip.AddrFrom4(octets))
 		case C.AF_INET6:
 			in6 := (*C.struct_sockaddr_in6)(unsafe.Pointer(node.ai_addr))
