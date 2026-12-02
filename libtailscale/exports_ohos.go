@@ -482,6 +482,11 @@ func TsnetTailnetMuxSetSelf(sd C.int, profile *C.char) C.int {
 	if err != nil {
 		return server.recErr(err)
 	}
+	if status.CurrentTailnet != nil && status.CurrentTailnet.MagicDNSSuffix != "" {
+		_ = ohosTailnetOwner.mux.SetDNSSuffix(name, status.CurrentTailnet.MagicDNSSuffix)
+	} else if status.MagicDNSSuffix != "" {
+		_ = ohosTailnetOwner.mux.SetDNSSuffix(name, status.MagicDNSSuffix)
+	}
 	for _, peer := range status.Peer {
 		if peer == nil {
 			continue

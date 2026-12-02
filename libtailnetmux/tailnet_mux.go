@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net/netip"
+	"strings"
 	"sync"
 )
 
@@ -115,10 +116,11 @@ func (q *TailnetQueue) offer(packet []byte) error {
 }
 
 type tailnetProfile struct {
-	self4 netip.Addr
-	self6 netip.Addr
-	exit  bool
-	queue *TailnetQueue
+	self4     netip.Addr
+	self6     netip.Addr
+	exit      bool
+	dnsSuffix string
+	queue     *TailnetQueue
 }
 
 type tailnetPlan struct {
@@ -134,6 +136,7 @@ type tailnetPlan struct {
 type TailnetMux struct {
 	mu            sync.Mutex
 	profiles      map[string]*tailnetProfile
+	profileOrder  []string
 	leases        map[tailnetLeaseKey]netip.Addr
 	tunGeneration uint64
 	plan          tailnetPlan
@@ -185,6 +188,7 @@ func (m *TailnetMux) AddProfile(id string, self4, self6 netip.Addr) (*TailnetQue
 	}
 	queue := newTailnetQueue()
 	m.profiles[id] = &tailnetProfile{self4: self4.Unmap(), self6: self6, queue: queue}
+	m.profileOrder = append(m.profileOrder, id)
 	return queue, nil
 }
 
@@ -204,6 +208,22 @@ func (m *TailnetMux) SetSelf(id string, self4, self6 netip.Addr) error {
 	return nil
 }
 
+// SetDNSSuffix 记录档案的 MagicDNS 完整后缀，供 quad-100 DNS 按查询名归属。
+func (m *TailnetMux) SetDNSSuffix(id, suffix string) error {
+	suffix = strings.ToLower(strings.TrimSpace(strings.Trim(suffix, ".")))
+	if id == "" || suffix == "" {
+		return errTailnetInvalid
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	profile := m.profiles[id]
+	if profile == nil {
+		return errTailnetMissing
+	}
+	profile.dnsSuffix = suffix
+	return nil
+}
+
 // RemoveProfile 停止一个档案并关闭其队列，保留租约和系统 TUN 代次。
 func (m *TailnetMux) RemoveProfile(id string) error {
 	m.mu.Lock()
@@ -213,6 +233,12 @@ func (m *TailnetMux) RemoveProfile(id string) error {
 		return errTailnetMissing
 	}
 	delete(m.profiles, id)
+	for index, name := range m.profileOrder {
+		if name == id {
+			m.profileOrder = append(m.profileOrder[:index], m.profileOrder[index+1:]...)
+			break
+		}
+	}
 	for key := range m.flowVisible {
 		if key.profile == id {
 			delete(m.flowVisible, key)
@@ -347,6 +373,19 @@ func (m *TailnetMux) FromHost(packet []byte) (TailnetResult, error) {
 			action, name = TailnetForward, owner
 			m.rememberFlowLocked(owner, destination, destination)
 		}
+	} else if destination == tailnetQuad100() {
+		// quad-100 DNS：按查询名完整后缀归属档案；未匹配走最先启动的档案，
+		// 由该档案的上游解析器继续解析公网名。非 53 端口的目的地直接丢弃。
+		queryName, isDNS := tailnetDNSQueryName(packet)
+		if isDNS {
+			dnsID, dnsProfile := m.dnsProfileLocked(queryName)
+			profile = dnsProfile
+			if profile != nil && source == tailnetHostNAT(false) {
+				translated, err = tailnetRewrite(packet, source, profile.self4, destination, destination)
+				action, name = TailnetForward, dnsID
+				m.rememberFlowLocked(dnsID, destination, destination)
+			}
+		}
 	} else if tailnetOverlay(destination) {
 		// 未登记的 Tailscale 地址不能交回主机，否则系统路由会把它再次送入 TUN。
 		action = TailnetDrop
@@ -456,6 +495,103 @@ func (m *TailnetMux) canonicalOwnerLocked(canonical netip.Addr) (string, bool) {
 		}
 	}
 	return owner, unique
+}
+
+// tailnetQuad100 是 Tailscale MagicDNS 解析器地址；DNS 按查询名归属档案。
+func tailnetQuad100() netip.Addr {
+	return netip.MustParseAddr("100.100.100.100")
+}
+
+// dnsProfileLocked 按查询名完整后缀选择档案。后缀匹配必须落在标签边界；
+// 无档案匹配时退回最先启动的档案，让公网名由主档案的上游解析器继续。
+func (m *TailnetMux) dnsProfileLocked(queryName string) (string, *tailnetProfile) {
+	name := strings.ToLower(strings.TrimSuffix(queryName, "."))
+	if len(m.profileOrder) == 0 {
+		return "", nil
+	}
+	if name != "" {
+		for _, id := range m.profileOrder {
+			profile := m.profiles[id]
+			if profile == nil || profile.dnsSuffix == "" {
+				continue
+			}
+			suffix := profile.dnsSuffix
+			if len(name) == len(suffix) && name == suffix {
+				return id, profile
+			}
+			if len(name) > len(suffix) &&
+				strings.HasSuffix(name, suffix) &&
+				name[len(name)-len(suffix)-1] == '.' {
+				return id, profile
+			}
+		}
+	}
+	fallback := m.profileOrder[0]
+	return fallback, m.profiles[fallback]
+}
+
+// tailnetDNSQueryName 从 UDP:53 或 TCP:53 包中提取查询 QNAME（不含末尾点）。
+// 非端口 53 的包返回 isDNS=false；无法安全解析的 DNS 包返回空名（退回主档案）。
+func tailnetDNSQueryName(packet []byte) (string, bool) {
+	if len(packet) < 24 || packet[0]>>4 != 4 {
+		return "", false
+	}
+	header := int(packet[0]&0x0f) * 4
+	if header < 20 || len(packet) <= header {
+		return "", false
+	}
+	var payloadOffset int
+	switch packet[9] {
+	case 17:
+		if len(packet) < header+8 {
+			return "", false
+		}
+		port := binary.BigEndian.Uint16(packet[header+2 : header+4])
+		if port != 53 {
+			return "", false
+		}
+		payloadOffset = header + 8
+	case 6:
+		if len(packet) < header+20 {
+			return "", false
+		}
+		port := binary.BigEndian.Uint16(packet[header+2 : header+4])
+		if port != 53 {
+			return "", false
+		}
+		dataOffset := int(packet[header+12]>>4) * 4
+		if dataOffset < 20 || len(packet) < header+dataOffset {
+			return "", false
+		}
+		payloadOffset = header + dataOffset
+	default:
+		return "", false
+	}
+	dnsHeader := payloadOffset
+	if packet[9] == 6 {
+		// TCP DNS 带两字节长度前缀。
+		dnsHeader += 2
+	}
+	if len(packet) < dnsHeader+17 {
+		return "", true
+	}
+	var name []byte
+	offset := dnsHeader + 12
+	for len(name) < 253 {
+		length := int(packet[offset])
+		if length == 0 {
+			break
+		}
+		if length&0xc0 != 0 || len(packet) < offset+1+length {
+			return string(name), true
+		}
+		if len(name) > 0 {
+			name = append(name, '.')
+		}
+		name = append(name, packet[offset+1:offset+1+length]...)
+		offset += 1 + length
+	}
+	return string(name), true
 }
 
 func (m *TailnetMux) allocateLocked(ipv6 bool) (netip.Addr, error) {

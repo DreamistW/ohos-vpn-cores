@@ -6,6 +6,7 @@ package main
 import (
 	"encoding/binary"
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -258,6 +259,103 @@ func TestTailnetCrossProfileCanonicalReplyIsRejected(t *testing.T) {
 	}
 }
 
+func TestTailnetQuad100DNSSelectsProfileBySuffix(t *testing.T) {
+	mux := NewTailnetMux()
+	queueA := mustTailnetProfile(t, mux, "a")
+	queueB := mustTailnetProfile(t, mux, "b")
+	if err := mux.SetDNSSuffix("a", "tail-a.ts.net."); err != nil {
+		t.Fatal(err)
+	}
+	if err := mux.SetDNSSuffix("b", "tail-b.ts.net"); err != nil {
+		t.Fatal(err)
+	}
+	packet := tailnetUDPPayload(t, netip.MustParseAddr("100.127.0.1"), tailnetQuad100(), 40000, 53,
+		tailnetDNSQuery(t, "debian-1.tail-a.ts.net"))
+	result, err := mux.FromHost(packet)
+	if err != nil || result.Action != TailnetForward || result.Profile != "a" {
+		t.Fatalf("dns forward = %+v %v", result, err)
+	}
+	delivered, err := queueA.Take()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, destination, err := tailnetEndpoints(delivered)
+	if err != nil || source != netip.MustParseAddr("100.64.0.1") || destination != tailnetQuad100() {
+		t.Fatalf("dns translation = %s -> %s (%v)", source, destination, err)
+	}
+	select {
+	case unexpected := <-queueB.packets:
+		t.Fatalf("profile b received dns %x", unexpected)
+	default:
+	}
+	// 回包：引擎以 quad-100 为源答复档案自身地址；主机侧必须保留 quad-100 源。
+	reply := tailnetUDPPacket(t, tailnetQuad100(), netip.MustParseAddr("100.64.0.1"), 53, 40000, []byte("answ"))
+	translated, err := mux.FromProfile("a", reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, destination, _ = tailnetEndpoints(translated)
+	if source != tailnetQuad100() || destination != netip.MustParseAddr("100.127.0.1") {
+		t.Fatalf("dns reply = %s -> %s", source, destination)
+	}
+}
+
+func TestTailnetQuad100DNSFallsBackToPrimaryAndBoundary(t *testing.T) {
+	mux := NewTailnetMux()
+	queueA := mustTailnetProfile(t, mux, "a")
+	mustTailnetProfile(t, mux, "b")
+	if err := mux.SetDNSSuffix("a", "tail-a.ts.net"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mux.SetDNSSuffix("b", "tail-b.ts.net"); err != nil {
+		t.Fatal(err)
+	}
+	// 公网名无后缀匹配：退回最先启动的档案 a。
+	public := tailnetUDPPayload(t, netip.MustParseAddr("100.127.0.1"), tailnetQuad100(), 40000, 53,
+		tailnetDNSQuery(t, "example.com"))
+	result, err := mux.FromHost(public)
+	if err != nil || result.Action != TailnetForward || result.Profile != "a" {
+		t.Fatalf("public dns = %+v %v", result, err)
+	}
+	if _, err := queueA.Take(); err != nil {
+		t.Fatal(err)
+	}
+	// 跨档案：b 的后缀查询不得进入 a。
+	cross := tailnetUDPPayload(t, netip.MustParseAddr("100.127.0.1"), tailnetQuad100(), 40000, 53,
+		tailnetDNSQuery(t, "host.tail-b.ts.net"))
+	result, err = mux.FromHost(cross)
+	if err != nil || result.Action != TailnetForward || result.Profile != "b" {
+		t.Fatalf("cross dns = %+v %v", result, err)
+	}
+	// 标签边界：evil-tail-a.ts.net 不属于 tail-a.ts.net 的后缀。
+	spoof := tailnetUDPPayload(t, netip.MustParseAddr("100.127.0.1"), tailnetQuad100(), 40000, 53,
+		tailnetDNSQuery(t, "evil-tail-a.ts.net"))
+	result, err = mux.FromHost(spoof)
+	if err != nil || result.Action != TailnetForward || result.Profile != "a" {
+		t.Fatalf("boundary dns = %+v %v", result, err)
+	}
+}
+
+func TestTailnetQuad100DNSNonDNSPacketDrops(t *testing.T) {
+	mux := NewTailnetMux()
+	queueA := mustTailnetProfile(t, mux, "a")
+	if err := mux.SetDNSSuffix("a", "tail-a.ts.net"); err != nil {
+		t.Fatal(err)
+	}
+	// 非 53 端口的目的地不是 DNS：quad-100 不得转发，也不能交回主机。
+	packet := tailnetUDPPayload(t, netip.MustParseAddr("100.127.0.1"), tailnetQuad100(), 40000, 7937,
+		tailnetDNSQuery(t, "host.tail-a.ts.net"))
+	result, err := mux.FromHost(packet)
+	if err != nil || result.Action != TailnetDrop {
+		t.Fatalf("non-dns quad-100 = %+v %v", result, err)
+	}
+	select {
+	case unexpected := <-queueA.packets:
+		t.Fatalf("profile a received %x", unexpected)
+	default:
+	}
+}
+
 func tailnetChecksumValid(t *testing.T, packet []byte) bool {
 	t.Helper()
 	checked := append([]byte(nil), packet...)
@@ -312,4 +410,27 @@ func tailnetUDPPacket(t *testing.T, source, destination netip.Addr, sourcePort, 
 	copy(segment[8:], payload)
 	binary.BigEndian.PutUint16(segment[6:], tailnetTransportChecksum(source, destination, 17, segment))
 	return packet
+}
+
+func tailnetUDPPayload(t *testing.T, source, destination netip.Addr, sourcePort, destinationPort uint16, payload []byte) []byte {
+	return tailnetUDPPacket(t, source, destination, sourcePort, destinationPort, payload)
+}
+
+// tailnetDNSQuery 构造一条标准 UDP DNS 查询（ID 0x1234，单个问题，递归位）。
+func tailnetDNSQuery(t *testing.T, name string) []byte {
+	t.Helper()
+	message := make([]byte, 12, 12+len(name)+2+4)
+	binary.BigEndian.PutUint16(message[0:], 0x1234)
+	message[2] = 0x01
+	message[5] = 1
+	for _, label := range strings.Split(strings.Trim(name, "."), ".") {
+		if len(label) == 0 || len(label) > 63 || len(message)+1+len(label)+4 > 512 {
+			t.Fatalf("invalid dns query label %q", label)
+		}
+		message = append(message, byte(len(label)))
+		message = append(message, label...)
+	}
+	message = append(message, 0)
+	message = append(message, 0, 1, 0, 1)
+	return message
 }
