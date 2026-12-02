@@ -368,6 +368,34 @@ func TsnetSetTunFD(sd, fd, mtu C.int) C.int {
 
 var ohosTailnetOwner *TailnetOwner
 
+// TsnetTailnetMuxOwned 报告转发器是否已持有系统 TUN。
+//
+//export TsnetTailnetMuxOwned
+func TsnetTailnetMuxOwned() C.int {
+	if ohosTailnetOwner != nil {
+		return 1
+	}
+	return 0
+}
+
+// TsnetTailnetMuxDetach 移除一个档案并关闭其队列，不触碰系统 TUN。
+// 调用方须先关闭该档案的 tsnet server。
+//
+//export TsnetTailnetMuxDetach
+func TsnetTailnetMuxDetach(profile *C.char) C.int {
+	if ohosTailnetOwner == nil || profile == nil {
+		return C.EBADF
+	}
+	name := strings.TrimSpace(C.GoString(profile))
+	if name == "" {
+		return C.EINVAL
+	}
+	if err := ohosTailnetOwner.mux.RemoveProfile(name); err != nil {
+		return C.ENOENT
+	}
+	return 0
+}
+
 // TsnetTailnetMuxOpen 让转发器独占系统 TUN。已有单账号 TunFD 路径不得同时使用。
 //
 //export TsnetTailnetMuxOpen
@@ -409,12 +437,13 @@ func TsnetTailnetMuxAttach(sd C.int, profile *C.char) C.int {
 }
 
 // TsnetTailnetMuxCounters 返回转发器诊断计数：转发/丢弃包数、系统 fd 读取的
-// 包数与错误数、最后一次读错误码。不包含地址或载荷。
+// 包数与错误数、最后一次读错误码、系统 TUN 代次。不包含地址或载荷。
+// 档案增减不得改变 tunGeneration；非零说明系统 TUN 被替换过。
 //
 //export TsnetTailnetMuxCounters
-func TsnetTailnetMuxCounters(forwarded, dropped, readPackets, readErrors, lastReadErrno *C.uint64_t) C.int {
+func TsnetTailnetMuxCounters(forwarded, dropped, readPackets, readErrors, lastReadErrno, tunGeneration *C.uint64_t) C.int {
 	if ohosTailnetOwner == nil || forwarded == nil || dropped == nil ||
-		readPackets == nil || readErrors == nil || lastReadErrno == nil {
+		readPackets == nil || readErrors == nil || lastReadErrno == nil || tunGeneration == nil {
 		return C.EBADF
 	}
 	mux := ohosTailnetOwner.mux
@@ -425,6 +454,7 @@ func TsnetTailnetMuxCounters(forwarded, dropped, readPackets, readErrors, lastRe
 	*readPackets = C.uint64_t(mux.readPackets)
 	*readErrors = C.uint64_t(mux.readErrors)
 	*lastReadErrno = C.uint64_t(mux.lastReadErrno)
+	*tunGeneration = C.uint64_t(mux.tunGeneration)
 	return 0
 }
 
