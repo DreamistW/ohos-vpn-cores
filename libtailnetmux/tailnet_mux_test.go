@@ -1,0 +1,315 @@
+// Copyright (c) 2026 DreamistW <yume.w@outlook.com>
+// SPDX-License-Identifier: MIT
+
+package main
+
+import (
+	"encoding/binary"
+	"net/netip"
+	"testing"
+)
+
+func TestTailnetSameCanonicalAddressUsesDistinctLeases(t *testing.T) {
+	mux := NewTailnetMux()
+	queueA := mustTailnetProfile(t, mux, "a")
+	queueB := mustTailnetProfile(t, mux, "b")
+	canonical := netip.MustParseAddr("100.64.0.8")
+	first, err := mux.Lease("a", "node-a", canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := mux.Lease("b", "node-b", canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Effective == second.Effective || first.Effective.Compare(second.Effective) >= 0 {
+		t.Fatalf("leases = %s %s", first.Effective, second.Effective)
+	}
+	again, err := mux.Lease("a", "node-a", canonical)
+	if err != nil || again.Effective != first.Effective {
+		t.Fatalf("lease changed: %v %s", err, again.Effective)
+	}
+	packet := tailnetUDPPacket(t, netip.MustParseAddr("100.127.0.1"), first.Effective, 40000, 80, []byte("alpha"))
+	result, err := mux.FromHost(packet)
+	if err != nil || result.Action != TailnetForward || result.Profile != "a" {
+		t.Fatalf("forward = %+v %v", result, err)
+	}
+	delivered, err := queueA.Take()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, destination, err := tailnetEndpoints(delivered)
+	if err != nil || source != netip.MustParseAddr("100.64.0.1") || destination != canonical {
+		t.Fatalf("translated = %s -> %s (%v)", source, destination, err)
+	}
+	select {
+	case unexpected := <-queueB.packets:
+		t.Fatalf("other profile received %x", unexpected)
+	default:
+	}
+}
+
+func TestTailnetProfileChurnDoesNotReplaceSystemTun(t *testing.T) {
+	mux := NewTailnetMux()
+	queueA := mustTailnetProfile(t, mux, "a")
+	lease, err := mux.Lease("a", "node-a", netip.MustParseAddr("100.64.0.8"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustTailnetProfile(t, mux, "b")
+	if _, err := mux.Lease("b", "node-b", netip.MustParseAddr("100.64.0.8")); err != nil {
+		t.Fatal(err)
+	}
+	if err := mux.RemoveProfile("b"); err != nil {
+		t.Fatal(err)
+	}
+	if mux.TunGeneration() != 0 {
+		t.Fatal("profile churn replaced system TUN")
+	}
+	result, err := mux.FromHost(tailnetUDPPacket(t, netip.MustParseAddr("100.127.0.1"), lease.Effective, 40000, 80, []byte("alive")))
+	if err != nil || result.Action != TailnetForward || result.Profile != "a" {
+		t.Fatalf("healthy profile = %+v %v", result, err)
+	}
+	if _, err := queueA.Take(); err != nil {
+		t.Fatal(err)
+	}
+	reply := tailnetUDPPacket(t, netip.MustParseAddr("100.64.0.8"), netip.MustParseAddr("100.64.0.1"), 80, 40000, []byte("alive"))
+	translated, err := mux.FromProfile("a", reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, destination, _ := tailnetEndpoints(translated)
+	if source != lease.Effective || destination != netip.MustParseAddr("100.127.0.1") {
+		t.Fatalf("reply = %s -> %s", source, destination)
+	}
+	mux.ReplaceSystemTun()
+	if mux.TunGeneration() != 1 {
+		t.Fatal("explicit replacement was not recorded")
+	}
+}
+
+func TestTailnetRouteConflictPauseAndUnroute(t *testing.T) {
+	mux := NewTailnetMux()
+	mustTailnetProfile(t, mux, "a")
+	mustTailnetProfile(t, mux, "b")
+	prefix := netip.MustParsePrefix("198.51.100.0/24")
+	if err := mux.SetRoutes([]TailnetRoute{{"a", prefix}, {"b", prefix}}, nil, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if conflicts := mux.Conflicts(); len(conflicts) != 1 || conflicts[0] != prefix {
+		t.Fatalf("conflicts = %v", conflicts)
+	}
+	packet := tailnetUDPPacket(t, netip.MustParseAddr("100.127.0.1"), netip.MustParseAddr("198.51.100.9"), 40000, 80, []byte("wait"))
+	result, err := mux.FromHost(packet)
+	if err != nil || result.Action != TailnetPause {
+		t.Fatalf("pause = %+v %v", result, err)
+	}
+	if err := mux.SetRoutes([]TailnetRoute{{"a", prefix}, {"b", prefix}}, []TailnetChoice{{Prefix: prefix, Unroute: true}}, "", false); err != nil {
+		t.Fatal(err)
+	}
+	result, err = mux.FromHost(packet)
+	if err != nil || result.Action != TailnetHostRoute {
+		t.Fatalf("unroute = %+v %v", result, err)
+	}
+	if mux.TunGeneration() != 0 {
+		t.Fatal("route decision replaced system TUN")
+	}
+}
+
+func TestTailnetExitOutageDropsInsteadOfFallback(t *testing.T) {
+	mux := NewTailnetMux()
+	mustTailnetProfile(t, mux, "a")
+	mustTailnetProfile(t, mux, "b")
+	packet := tailnetUDPPacket(t, netip.MustParseAddr("100.127.0.1"), netip.MustParseAddr("203.0.113.8"), 40000, 443, []byte("public"))
+	if err := mux.SetRoutes(nil, nil, "b", false); err != nil {
+		t.Fatal(err)
+	}
+	result, err := mux.FromHost(packet)
+	if err != nil || result.Action != TailnetDrop {
+		t.Fatalf("outage = %+v %v", result, err)
+	}
+	if err := mux.SetRoutes(nil, nil, "b", true); err != nil {
+		t.Fatal(err)
+	}
+	result, err = mux.FromHost(packet)
+	if err != nil || result.Action != TailnetForward || result.Profile != "b" {
+		t.Fatalf("exit = %+v %v", result, err)
+	}
+	source, destination, _ := tailnetEndpoints(result.Packet)
+	if source != netip.MustParseAddr("100.70.0.1") || destination != netip.MustParseAddr("203.0.113.8") {
+		t.Fatalf("exit translation = %s -> %s", source, destination)
+	}
+	if !tailnetChecksumValid(t, result.Packet) {
+		t.Fatal("exit checksum invalid")
+	}
+	overlay := tailnetUDPPacket(t, netip.MustParseAddr("100.127.0.1"), netip.MustParseAddr("100.64.0.9"), 40000, 80, []byte("cgnat"))
+	result, err = mux.FromHost(overlay)
+	if err != nil || result.Action != TailnetDrop {
+		t.Fatalf("unknown tailscale address = %+v %v", result, err)
+	}
+}
+
+func TestTailnetIPv6RoundTrip(t *testing.T) {
+	mux := NewTailnetMux()
+	mustTailnetProfile(t, mux, "a")
+	lease, err := mux.Lease("a", "node-a", netip.MustParseAddr("fd7a:115c:a1e0::8"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := mux.FromHost(tailnetUDPPacket(t, netip.MustParseAddr("fd6d:6e65:7400::1"), lease.Effective, 40000, 80, []byte("v6")))
+	if err != nil || result.Action != TailnetForward {
+		t.Fatalf("ipv6 = %+v %v", result, err)
+	}
+	source, destination, _ := tailnetEndpoints(result.Packet)
+	if source != netip.MustParseAddr("fd7a:115c:a1e0::1") || destination != netip.MustParseAddr("fd7a:115c:a1e0::8") {
+		t.Fatalf("ipv6 translation = %s -> %s", source, destination)
+	}
+	if !tailnetChecksumValid(t, result.Packet) {
+		t.Fatal("ipv6 checksum invalid")
+	}
+}
+
+func TestTailnetCanonicalPeerKeepsKernelTuple(t *testing.T) {
+	mux := NewTailnetMux()
+	queueA := mustTailnetProfile(t, mux, "a")
+	mustTailnetProfile(t, mux, "b")
+	canonical := netip.MustParseAddr("100.96.49.123")
+	if _, err := mux.Lease("a", "node-a", canonical); err != nil {
+		t.Fatal(err)
+	}
+	packet := tailnetUDPPacket(t, netip.MustParseAddr("100.127.0.1"), canonical, 40000, 18084, []byte("direct"))
+	result, err := mux.FromHost(packet)
+	if err != nil || result.Action != TailnetForward || result.Profile != "a" {
+		t.Fatalf("canonical forward = %+v %v", result, err)
+	}
+	delivered, err := queueA.Take()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, destination, err := tailnetEndpoints(delivered)
+	if err != nil || source != netip.MustParseAddr("100.64.0.1") || destination != canonical {
+		t.Fatalf("canonical translation = %s -> %s (%v)", source, destination, err)
+	}
+	reply := tailnetUDPPacket(t, canonical, netip.MustParseAddr("100.64.0.1"), 18084, 40000, []byte("back"))
+	translated, err := mux.FromProfile("a", reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, destination, _ = tailnetEndpoints(translated)
+	if source != canonical || destination != netip.MustParseAddr("100.127.0.1") {
+		t.Fatalf("canonical reply = %s -> %s", source, destination)
+	}
+}
+
+func TestTailnetSharedCanonicalDropsDirectAndMapsReply(t *testing.T) {
+	mux := NewTailnetMux()
+	mustTailnetProfile(t, mux, "a")
+	mustTailnetProfile(t, mux, "b")
+	canonical := netip.MustParseAddr("100.64.0.8")
+	first, err := mux.Lease("a", "node-a", canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := mux.Lease("b", "node-b", canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := tailnetUDPPacket(t, netip.MustParseAddr("100.127.0.1"), canonical, 40000, 80, []byte("ambiguous"))
+	result, err := mux.FromHost(packet)
+	if err != nil || result.Action != TailnetDrop {
+		t.Fatalf("shared canonical = %+v %v", result, err)
+	}
+	throughA := tailnetUDPPacket(t, netip.MustParseAddr("100.127.0.1"), first.Effective, 40000, 80, []byte("to-a"))
+	result, err = mux.FromHost(throughA)
+	if err != nil || result.Action != TailnetForward || result.Profile != "a" {
+		t.Fatalf("effective forward = %+v %v", result, err)
+	}
+	replyA := tailnetUDPPacket(t, canonical, netip.MustParseAddr("100.64.0.1"), 80, 40000, []byte("from-a"))
+	translated, err := mux.FromProfile("a", replyA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, _, _ := tailnetEndpoints(translated)
+	if source != first.Effective {
+		t.Fatalf("profile a reply source = %s", source)
+	}
+	replyB := tailnetUDPPacket(t, canonical, netip.MustParseAddr("100.70.0.1"), 80, 40000, []byte("from-b"))
+	translated, err = mux.FromProfile("b", replyB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, _, _ = tailnetEndpoints(translated)
+	if source != second.Effective {
+		t.Fatalf("profile b reply source = %s", source)
+	}
+}
+
+func TestTailnetCrossProfileCanonicalReplyIsRejected(t *testing.T) {
+	mux := NewTailnetMux()
+	mustTailnetProfile(t, mux, "a")
+	mustTailnetProfile(t, mux, "b")
+	canonical := netip.MustParseAddr("100.64.0.8")
+	if _, err := mux.Lease("a", "node-a", canonical); err != nil {
+		t.Fatal(err)
+	}
+	reply := tailnetUDPPacket(t, canonical, netip.MustParseAddr("100.70.0.1"), 80, 40000, []byte("spoof"))
+	if _, err := mux.FromProfile("b", reply); err == nil {
+		t.Fatal("profile b must not emit packets for a peer owned by profile a")
+	}
+}
+
+func tailnetChecksumValid(t *testing.T, packet []byte) bool {
+	t.Helper()
+	checked := append([]byte(nil), packet...)
+	if checked[0]>>4 == 4 {
+		got := binary.BigEndian.Uint16(checked[10:12])
+		binary.BigEndian.PutUint16(checked[10:12], 0)
+		if tailnetChecksum(checked[:20]) != got {
+			return false
+		}
+	}
+	return true
+}
+
+func mustTailnetProfile(t *testing.T, mux *TailnetMux, id string) *TailnetQueue {
+	t.Helper()
+	addresses := map[string][2]string{
+		"a": {"100.64.0.1", "fd7a:115c:a1e0::1"},
+		"b": {"100.70.0.1", "fd7a:115c:a1e0::2"},
+	}
+	queue, err := mux.AddProfile(id, netip.MustParseAddr(addresses[id][0]), netip.MustParseAddr(addresses[id][1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return queue
+}
+
+func tailnetUDPPacket(t *testing.T, source, destination netip.Addr, sourcePort, destinationPort uint16, payload []byte) []byte {
+	t.Helper()
+	header := 20
+	if source.Is6() {
+		header = 40
+	}
+	packet := make([]byte, header+8+len(payload))
+	if source.Is4() {
+		packet[0] = 0x45
+		binary.BigEndian.PutUint16(packet[2:], uint16(len(packet)))
+		packet[8], packet[9] = 64, 17
+		copy(packet[12:16], source.AsSlice())
+		copy(packet[16:20], destination.AsSlice())
+		binary.BigEndian.PutUint16(packet[10:], tailnetChecksum(packet[:20]))
+	} else {
+		packet[0] = 0x60
+		binary.BigEndian.PutUint16(packet[4:], uint16(8+len(payload)))
+		packet[6], packet[7] = 17, 64
+		copy(packet[8:24], source.AsSlice())
+		copy(packet[24:40], destination.AsSlice())
+	}
+	segment := packet[header:]
+	binary.BigEndian.PutUint16(segment[0:], sourcePort)
+	binary.BigEndian.PutUint16(segment[2:], destinationPort)
+	binary.BigEndian.PutUint16(segment[4:], uint16(8+len(payload)))
+	copy(segment[8:], payload)
+	binary.BigEndian.PutUint16(segment[6:], tailnetTransportChecksum(source, destination, 17, segment))
+	return packet
+}

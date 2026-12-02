@@ -29,4 +29,11 @@ for source in sorted((core / 'libwireguard').glob('wireguard_*.go')):
     if source.name == 'wireguard_ohos.go' or source.name.endswith('_test.go'):
         continue
     (target / ('vpncore_' + source.name)).write_bytes(source.read_bytes())
+# 多 tailnet 转发逻辑同样进入同一个 main package，但不持有系统 TUN。
+for stale in target.glob('vpncore_tailnet_*.go'):
+    stale.unlink()
+for source in sorted((core / 'libtailnetmux').glob('*.go')):
+    if source.name.endswith('_test.go'):
+        continue
+    (target / ('vpncore_' + source.name)).write_bytes(source.read_bytes())
 (target / 'exports_ohos.go').write_bytes((core / 'libtailscale/exports_ohos.go').read_bytes())

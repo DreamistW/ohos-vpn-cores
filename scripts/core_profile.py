@@ -45,7 +45,7 @@ def compute_build_id(root):
     if not (root / "libtailscale").is_dir():
         root = PROJECT
     inputs = {"go/go.mod", "libtailscale/upstream.lock"}
-    for directory in ("go", "libtailscale", "libwireguard"):
+    for directory in ("go", "libtailscale", "libwireguard", "libtailnetmux"):
         inputs.update(path.relative_to(root).as_posix() for path in (root / directory).glob("*.go")
                       if not path.name.endswith("_test.go"))
     if (root / "go/go.sum").exists():

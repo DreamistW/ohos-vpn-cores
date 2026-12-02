@@ -366,6 +366,105 @@ func TsnetSetTunFD(sd, fd, mtu C.int) C.int {
 	return 0
 }
 
+var ohosTailnetOwner *TailnetOwner
+
+// TsnetTailnetMuxOpen 让转发器独占系统 TUN。已有单账号 TunFD 路径不得同时使用。
+//
+//export TsnetTailnetMuxOpen
+func TsnetTailnetMuxOpen(fd, mtu C.int) C.int {
+	if ohosTailnetOwner != nil || fd <= 0 || mtu < 576 || mtu > 1500 {
+		return C.EBUSY
+	}
+	owner, err := OwnOpenHarmonyTun(int(fd), int(mtu))
+	if err != nil {
+		return C.EIO
+	}
+	ohosTailnetOwner = owner
+	return 0
+}
+
+// TsnetTailnetMuxAttach 在 TsnetStart 前把该 server 接到自己的内存 TUN。
+//
+//export TsnetTailnetMuxAttach
+func TsnetTailnetMuxAttach(sd C.int, profile *C.char) C.int {
+	server := getServer(sd)
+	if server == nil || ohosTailnetOwner == nil || profile == nil {
+		return C.EBADF
+	}
+	name := strings.TrimSpace(C.GoString(profile))
+	self4, self6, err := ohosTailnetOwner.mux.NextSelfAddresses()
+	if err != nil {
+		return C.ENOMEM
+	}
+	queue, err := ohosTailnetOwner.mux.AddProfile(name, self4, self6)
+	if err != nil {
+		return C.EEXIST
+	}
+	if _, err = AttachTsnetProfile(server.s, ohosTailnetOwner, name, queue, 1280); err != nil {
+		_ = ohosTailnetOwner.mux.RemoveProfile(name)
+		return C.EIO
+	}
+	server.s.TunFD = 0
+	return 0
+}
+
+// TsnetTailnetMuxCounters 返回转发器诊断计数：转发/丢弃包数、系统 fd 读取的
+// 包数与错误数、最后一次读错误码。不包含地址或载荷。
+//
+//export TsnetTailnetMuxCounters
+func TsnetTailnetMuxCounters(forwarded, dropped, readPackets, readErrors, lastReadErrno *C.uint64_t) C.int {
+	if ohosTailnetOwner == nil || forwarded == nil || dropped == nil ||
+		readPackets == nil || readErrors == nil || lastReadErrno == nil {
+		return C.EBADF
+	}
+	mux := ohosTailnetOwner.mux
+	mux.mu.Lock()
+	defer mux.mu.Unlock()
+	*forwarded = C.uint64_t(mux.forwarded)
+	*dropped = C.uint64_t(mux.dropped)
+	*readPackets = C.uint64_t(mux.readPackets)
+	*readErrors = C.uint64_t(mux.readErrors)
+	*lastReadErrno = C.uint64_t(mux.lastReadErrno)
+	return 0
+}
+
+// TsnetTailnetMuxSetSelf 在节点拿到尾网地址后更新档案身份，不重建系统 TUN。
+//
+//export TsnetTailnetMuxSetSelf
+func TsnetTailnetMuxSetSelf(sd C.int, profile *C.char) C.int {
+	server := getServer(sd)
+	if server == nil || ohosTailnetOwner == nil || profile == nil || !server.started {
+		return C.EBADF
+	}
+	ip4, ip6 := server.s.TailscaleIPs()
+	if !ip4.IsValid() || !ip6.IsValid() {
+		return C.EAGAIN
+	}
+	name := strings.TrimSpace(C.GoString(profile))
+	if err := ohosTailnetOwner.mux.SetSelf(name, ip4, ip6); err != nil {
+		return C.ENOENT
+	}
+	client, err := server.s.LocalClient()
+	if err != nil {
+		return server.recErr(err)
+	}
+	status, err := client.Status(context.Background())
+	if err != nil {
+		return server.recErr(err)
+	}
+	for _, peer := range status.Peer {
+		if peer == nil {
+			continue
+		}
+		for _, address := range peer.TailscaleIPs {
+			if _, err := ohosTailnetOwner.mux.Lease(name, string(peer.ID), address.Unmap()); err != nil {
+				return C.EIO
+			}
+		}
+	}
+	return 0
+}
+
 // TsnetSetExitNodeIP selects an approved Tailnet peer for default-route
 // traffic. An empty string explicitly disables exit-node selection.
 //
