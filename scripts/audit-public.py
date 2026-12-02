@@ -38,7 +38,7 @@ def main():
         if 'third_party_licenses' not in path.parts:
             text = path.read_text(encoding='utf-8')
             assert not forbidden.search(text), 'private environment data: ' + str(path.relative_to(core))
-            for line in text.splitlines():
+            for line_number, line in enumerate(text.splitlines(), start=1):
                 # Upstream patch context is retained verbatim for zero-fuzz application.
                 if path.suffix == '.patch' and line.startswith((' ', '-')):
                     continue
@@ -47,7 +47,9 @@ def main():
                     private_ranges = (ipaddress.IPv4Network((10 << 24, 8)),
                         ipaddress.IPv4Network(((172 << 24) + (16 << 16), 12)),
                         ipaddress.IPv4Network(((192 << 24) + (168 << 16), 16)))
-                    assert not any(address in prefix for prefix in private_ranges), 'private network constant in source'
+                    assert not any(address in prefix for prefix in private_ranges), (
+                        f'private network constant in source: {path.relative_to(core)}:{line_number}'
+                    )
         count += 1
     print(f'PUBLIC_SOURCE_AUDIT PASS files={count} licensed_modules={len(index["modules"])}')
 

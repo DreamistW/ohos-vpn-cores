@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,7 +24,7 @@ func sessionConfigs(ids ...string) []sessionTunnelConfig {
 	for i, id := range ids {
 		configs = append(configs, sessionTunnelConfig{
 			ID:      id,
-			Address: "10.99." + string(rune('1'+i)) + ".2/32",
+			Address: "198.51.100." + strconv.Itoa(i+1) + "/32",
 		})
 	}
 	return configs
@@ -34,11 +35,11 @@ func TestSessionAttachRejectsInvalid(t *testing.T) {
 	if err := m.attach(nil); err == nil {
 		t.Fatal("empty tunnel set accepted")
 	}
-	if err := m.attach([]sessionTunnelConfig{{ID: "a", Address: "10.0.0.2/32"},
-		{ID: "a", Address: "10.0.0.3/32"}}); err == nil {
+	if err := m.attach([]sessionTunnelConfig{{ID: "a", Address: "192.0.2.2/32"},
+		{ID: "a", Address: "192.0.2.3/32"}}); err == nil {
 		t.Fatal("duplicate tunnel id accepted")
 	}
-	if err := m.attach([]sessionTunnelConfig{{ID: "", Address: "10.0.0.2/32"}}); err == nil {
+	if err := m.attach([]sessionTunnelConfig{{ID: "", Address: "192.0.2.2/32"}}); err == nil {
 		t.Fatal("empty tunnel id accepted")
 	}
 	if err := m.attach([]sessionTunnelConfig{{ID: "a", Address: "not-an-address"}}); err == nil {
@@ -415,12 +416,12 @@ func TestResolveSessionEndpoints(t *testing.T) {
 		}
 	}
 	endpoints, err := resolveSessionEndpoints([]string{
-		"10.0.0.1:51820", "ok.example.com:51820", "down.example.com:51820",
+		"203.0.113.1:51820", "ok.example.com:51820", "down.example.com:51820",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if endpoints[0] != "10.0.0.1:51820" {
+	if endpoints[0] != "203.0.113.1:51820" {
 		t.Fatalf("IP endpoint changed: %q", endpoints[0])
 	}
 	if endpoints[1] != "192.0.2.1:51820" {
@@ -429,7 +430,7 @@ func TestResolveSessionEndpoints(t *testing.T) {
 	if endpoints[2] != "" {
 		t.Fatalf("failed resolution produced an endpoint: %q", endpoints[2])
 	}
-	if _, err := resolveSessionEndpoints([]string{"10.0.0.1:51820", "bad host:1"}); err == nil ||
+	if _, err := resolveSessionEndpoints([]string{"203.0.113.1:51820", "bad host:1"}); err == nil ||
 		err.Error() != endpointInvalidReason {
 		t.Fatalf("syntax error not hard-failed: %v", err)
 	}
