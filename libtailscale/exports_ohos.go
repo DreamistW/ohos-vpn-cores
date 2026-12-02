@@ -13,6 +13,7 @@ static inline void call_product_callback(ohos_product_callback cb, uint64_t toke
 import "C"
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -561,6 +562,93 @@ func TsnetGetExitNodeStatus(sd C.int, buf *C.char, buflen C.size_t) C.int {
 	}
 	s.recErr(nil)
 	return copyCString(buf, buflen, snapshot.exitNodeStatus)
+}
+
+// TsnetTailnetMuxEffective 返回某档案内规范地址当前的有效租约地址。
+// 附加档案的对端若与主档案共用规范地址，主机只能经该地址访问。
+//
+//export TsnetTailnetMuxEffective
+func TsnetTailnetMuxEffective(profile, canonical *C.char, buf *C.char, buflen C.size_t) C.int {
+	if ohosTailnetOwner == nil || profile == nil || canonical == nil || buf == nil || buflen == 0 {
+		return C.EBADF
+	}
+	name := strings.TrimSpace(C.GoString(profile))
+	addr, err := netip.ParseAddr(strings.TrimSpace(C.GoString(canonical)))
+	if err != nil {
+		return C.EINVAL
+	}
+	ohosTailnetOwner.mux.mu.Lock()
+	effective, ok := ohosTailnetOwner.mux.effectiveLocked(name, addr.Unmap())
+	ohosTailnetOwner.mux.mu.Unlock()
+	if !ok {
+		return C.ENOENT
+	}
+	return copyCString(buf, buflen, effective.String())
+}
+
+// TsnetTailnetEchoListen 在 debug 闸门档案的 netstack 内启动精确回显
+// （TCP 逐行 + UDP 数据报，同一端口）。仅限闸门进程调用，产品路径不得使用。
+//
+//export TsnetTailnetEchoListen
+func TsnetTailnetEchoListen(sd, port C.int) C.int {
+	server := getServer(sd)
+	if server == nil || !server.started || port < 1024 || port > 65535 {
+		return C.EBADF
+	}
+	address := fmt.Sprintf(":%d", int(port))
+	tcpListener, err := server.s.Listen("tcp", address)
+	if err != nil {
+		return C.EIO
+	}
+	go serveTailnetEchoTCP(tcpListener)
+	packetConn, err := server.s.ListenPacket("udp", address)
+	if err != nil {
+		// TCP 回显已可用；UDP 失败不阻塞闸门。
+		return 0
+	}
+	go serveTailnetEchoUDP(packetConn)
+	return 0
+}
+
+func serveTailnetEchoTCP(listener net.Listener) {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		go func(c net.Conn) {
+			defer c.Close()
+			reader := bufio.NewReader(c)
+			for {
+				line, err := reader.ReadString('\n')
+				if err != nil && line == "" {
+					return
+				}
+				token := strings.TrimSuffix(line, "\n")
+				if len(token) < 8 || len(token) > 96 {
+					return
+				}
+				if _, err := c.Write([]byte(token + "\n")); err != nil {
+					return
+				}
+			}
+		}(conn)
+	}
+}
+
+func serveTailnetEchoUDP(conn net.PacketConn) {
+	buffer := make([]byte, 256)
+	for {
+		size, remote, err := conn.ReadFrom(buffer)
+		if err != nil {
+			return
+		}
+		token := string(buffer[:size])
+		if len(token) < 8 || len(token) > 96 {
+			continue
+		}
+		conn.WriteTo(buffer[:size], remote)
+	}
 }
 
 func copyCString(dst *C.char, dstLen C.size_t, value string) C.int {

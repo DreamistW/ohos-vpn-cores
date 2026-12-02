@@ -482,15 +482,26 @@ func (m *TailnetMux) canonicalOwnerLocked(canonical netip.Addr) (string, bool) {
 	target := canonical.Unmap()
 	owner := ""
 	unique := false
+	claim := func(id string) bool {
+		if !unique {
+			owner, unique = id, true
+			return true
+		}
+		return id == owner
+	}
 	for key := range m.leases {
 		if key.canonical != target {
 			continue
 		}
-		if !unique {
-			owner, unique = key.profile, true
+		if !claim(key.profile) {
+			return "", false
+		}
+	}
+	for id, profile := range m.profiles {
+		if profile.self4 != target && profile.self6 != target {
 			continue
 		}
-		if key.profile != owner {
+		if !claim(id) {
 			return "", false
 		}
 	}
@@ -500,6 +511,17 @@ func (m *TailnetMux) canonicalOwnerLocked(canonical netip.Addr) (string, bool) {
 // tailnetQuad100 是 Tailscale MagicDNS 解析器地址；DNS 按查询名归属档案。
 func tailnetQuad100() netip.Addr {
 	return netip.MustParseAddr("100.100.100.100")
+}
+
+// effectiveLocked 返回档案内规范地址当前的有效租约地址。
+func (m *TailnetMux) effectiveLocked(profile string, canonical netip.Addr) (netip.Addr, bool) {
+	target := canonical.Unmap()
+	for key, effective := range m.leases {
+		if key.profile == profile && key.canonical == target {
+			return effective, true
+		}
+	}
+	return netip.Addr{}, false
 }
 
 // dnsProfileLocked 按查询名完整后缀选择档案。后缀匹配必须落在标签边界；

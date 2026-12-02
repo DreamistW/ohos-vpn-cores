@@ -243,6 +243,32 @@ func TestTailnetSharedCanonicalDropsDirectAndMapsReply(t *testing.T) {
 	if source != second.Effective {
 		t.Fatalf("profile b reply source = %s", source)
 	}
+	if effective, ok := mux.effectiveLocked("b", canonical); !ok || effective != second.Effective {
+		t.Fatalf("effective lookup = %s %v", effective, ok)
+	}
+	if _, ok := mux.effectiveLocked("c", canonical); ok {
+		t.Fatal("unknown profile returned an effective lease")
+	}
+}
+
+func TestTailnetSelfAddressForwardsToOwner(t *testing.T) {
+	mux := NewTailnetMux()
+	mustTailnetProfile(t, mux, "a")
+	queueB := mustTailnetProfile(t, mux, "b")
+	// 档案自身地址属于唯一拥有者：主机可直达该档案的自环服务。
+	packet := tailnetUDPPacket(t, netip.MustParseAddr("100.127.0.1"), netip.MustParseAddr("100.70.0.1"), 40000, 18084, []byte("self-b"))
+	result, err := mux.FromHost(packet)
+	if err != nil || result.Action != TailnetForward || result.Profile != "b" {
+		t.Fatalf("self address = %+v %v", result, err)
+	}
+	delivered, err := queueB.Take()
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, destination, _ := tailnetEndpoints(delivered)
+	if source != netip.MustParseAddr("100.70.0.1") || destination != netip.MustParseAddr("100.70.0.1") {
+		t.Fatalf("self translation = %s -> %s", source, destination)
+	}
 }
 
 func TestTailnetCrossProfileCanonicalReplyIsRejected(t *testing.T) {
