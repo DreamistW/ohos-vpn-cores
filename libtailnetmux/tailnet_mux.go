@@ -442,6 +442,18 @@ func (m *TailnetMux) FromHost(packet []byte) (TailnetResult, error) {
 				name = choice.Profile
 				m.rememberFlowLocked(choice.Profile, destination, destination)
 			}
+		} else if status == TailnetHostRoute && plan.exit != "" && tailnetPublic(destination) {
+			// 冲突选择不路由只撤销子网归属；默认公网出口仍按全局规则接管。
+			// 出口不可用时保持丢弃，不能把流量交回物理公网。
+			action = TailnetDrop
+			if plan.exitReady {
+				profile = m.profiles[plan.exit]
+				if profile != nil && source == tailnetHostNAT(destination.Is6()) {
+					translated, err = tailnetRewrite(packet, source, profileSelf(profile, destination.Is6()), destination, destination)
+					action, name = TailnetForward, plan.exit
+					m.rememberFlowLocked(plan.exit, destination, destination)
+				}
+			}
 		}
 	} else if owner, unique := m.canonicalOwnerLocked(destination); unique {
 		// 唯一拥有者的规范节点地址直连转发；不翻译目的地址，回包也保留规范源。

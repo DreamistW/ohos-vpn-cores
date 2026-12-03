@@ -557,6 +557,33 @@ func TsnetSetExitNodeIP(sd C.int, value *C.char) C.int {
 		return C.EINVAL
 	}
 	raw := strings.TrimSpace(C.GoString(value))
+	// 已启动账号通过 LocalAPI 就地修改出口，不重启其他账号或共享 TUN。
+	if s.started {
+		var address netip.Addr
+		if raw != "" {
+			parsed, err := netip.ParseAddr(raw)
+			if err != nil {
+				return s.recErr(err)
+			}
+			address = parsed.Unmap()
+		}
+		lc, err := s.s.LocalClient()
+		if err != nil {
+			return s.recErr(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err = lc.EditPrefs(ctx, &ipn.MaskedPrefs{
+			Prefs: ipn.Prefs{ExitNodeIP: address},
+			ExitNodeIPSet: true,
+			ExitNodeIDSet: true,
+		})
+		if err != nil {
+			return s.recErr(err)
+		}
+		s.s.ExitNodeIP = address
+		return s.recErr(nil)
+	}
 	if raw == "" {
 		s.s.ExitNodeIP = netip.Addr{}
 		s.recErr(nil)
@@ -568,6 +595,26 @@ func TsnetSetExitNodeIP(sd C.int, value *C.char) C.int {
 	}
 	s.s.ExitNodeIP = ip.Unmap()
 	s.recErr(nil)
+	return 0
+}
+
+// TsnetTailnetMuxReplaceTun 替换系统设备但保留账号队列、地址租约与流映射。
+//
+//export TsnetTailnetMuxSuspendTun
+func TsnetTailnetMuxSuspendTun() C.int {
+	if ohosTailnetOwner == nil || ohosTailnetOwner.Closed() { return C.EBADF }
+	if err := ohosTailnetOwner.SuspendSystemTun(); err != nil { return C.EIO }
+	return 0
+}
+
+// TsnetTailnetMuxReplaceTun 在路由重建后恢复系统设备。
+//
+//export TsnetTailnetMuxReplaceTun
+func TsnetTailnetMuxReplaceTun(fd C.int) C.int {
+	if ohosTailnetOwner == nil || ohosTailnetOwner.Closed() { return C.EBADF }
+	next, err := newRawSystemTUN(int(fd))
+	if err != nil { return C.EINVAL }
+	if err := ohosTailnetOwner.ReplaceSystemTun(next); err != nil { return C.EIO }
 	return 0
 }
 
