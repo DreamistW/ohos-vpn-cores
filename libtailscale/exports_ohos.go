@@ -16,6 +16,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -649,6 +650,79 @@ func serveTailnetEchoUDP(conn net.PacketConn) {
 		}
 		conn.WriteTo(buffer[:size], remote)
 	}
+}
+
+// TsnetTailnetMuxSetRoutes 整体切换公告路由、冲突选择与唯一出口。
+// routesSpec 为 "prefix|profile" 逗号列表；choicesSpec 为 "prefix|profile"
+// （归属）或 "prefix|"（不路由）。产品按档案路由状态调用，闸门用合成冲突。
+//
+//export TsnetTailnetMuxSetRoutes
+func TsnetTailnetMuxSetRoutes(routesSpec, choicesSpec, exitProfile *C.char, exitReady C.int) C.int {
+	if ohosTailnetOwner == nil || routesSpec == nil || choicesSpec == nil || exitProfile == nil {
+		return C.EBADF
+	}
+	routes := []TailnetRoute{}
+	for _, entry := range strings.Split(C.GoString(routesSpec), ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, "|", 2)
+		if len(parts) != 2 {
+			return C.EINVAL
+		}
+		prefix, err := netip.ParsePrefix(parts[0])
+		if err != nil {
+			return C.EINVAL
+		}
+		routes = append(routes, TailnetRoute{Profile: strings.TrimSpace(parts[1]), Prefix: prefix})
+	}
+	choices := []TailnetChoice{}
+	for _, entry := range strings.Split(C.GoString(choicesSpec), ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, "|", 2)
+		if len(parts) != 2 {
+			return C.EINVAL
+		}
+		prefix, err := netip.ParsePrefix(parts[0])
+		if err != nil {
+			return C.EINVAL
+		}
+		choices = append(choices, TailnetChoice{
+			Prefix:  prefix,
+			Profile: strings.TrimSpace(parts[1]),
+			Unroute: strings.TrimSpace(parts[1]) == "",
+		})
+	}
+	exit := strings.TrimSpace(C.GoString(exitProfile))
+	if err := ohosTailnetOwner.mux.SetRoutes(routes, choices, exit, exitReady != 0); err != nil {
+		if errors.Is(err, errTailnetConflict) {
+			return C.EEXIST
+		}
+		if errors.Is(err, errTailnetMissing) {
+			return C.ENOENT
+		}
+		return C.EINVAL
+	}
+	return 0
+}
+
+// TsnetTailnetMuxConflicts 返回尚无归属选择、由多个档案同时公告的前缀列表。
+//
+//export TsnetTailnetMuxConflicts
+func TsnetTailnetMuxConflicts(buf *C.char, buflen C.size_t) C.int {
+	if ohosTailnetOwner == nil || buf == nil || buflen == 0 {
+		return C.EBADF
+	}
+	prefixes := ohosTailnetOwner.mux.Conflicts()
+	parts := make([]string, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		parts = append(parts, prefix.String())
+	}
+	return copyCString(buf, buflen, strings.Join(parts, ","))
 }
 
 func copyCString(dst *C.char, dstLen C.size_t, value string) C.int {
