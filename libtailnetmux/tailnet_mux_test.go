@@ -105,6 +105,9 @@ func TestTailnetRouteConflictPauseAndUnroute(t *testing.T) {
 	if err != nil || result.Action != TailnetPause {
 		t.Fatalf("pause = %+v %v", result, err)
 	}
+	if counters := mux.RouteCounters(prefix); counters.Paused != 1 || counters.Forwarded != 0 || counters.Unrouted != 0 || counters.Dropped != 0 {
+		t.Fatalf("pause counters = %+v", counters)
+	}
 	if err := mux.SetRoutes([]TailnetRoute{{"a", prefix}, {"b", prefix}}, []TailnetChoice{{Prefix: prefix, Unroute: true}}, "", false); err != nil {
 		t.Fatal(err)
 	}
@@ -112,8 +115,156 @@ func TestTailnetRouteConflictPauseAndUnroute(t *testing.T) {
 	if err != nil || result.Action != TailnetHostRoute {
 		t.Fatalf("unroute = %+v %v", result, err)
 	}
+	if counters := mux.RouteCounters(prefix); counters.Unrouted != 1 || counters.Forwarded != 0 || counters.Paused != 0 || counters.Dropped != 0 {
+		t.Fatalf("unroute counters = %+v", counters)
+	}
 	if mux.TunGeneration() != 0 {
 		t.Fatal("route decision replaced system TUN")
+	}
+}
+
+func TestTailnetRouteCountersArePrefixScopedAndReset(t *testing.T) {
+	mux := NewTailnetMux()
+	queueA := mustTailnetProfile(t, mux, "a")
+	mustTailnetProfile(t, mux, "b")
+	conflictPrefix := netip.MustParsePrefix("198.51.100.0/24")
+	otherPrefix := netip.MustParsePrefix("203.0.113.0/24")
+	routes := []TailnetRoute{{"a", conflictPrefix}, {"b", conflictPrefix}, {"a", otherPrefix}}
+	conflictPacket := tailnetUDPPacket(t, netip.MustParseAddr("100.127.0.1"),
+		netip.MustParseAddr("198.51.100.9"), 40000, 80, []byte("conflict"))
+	otherPacket := tailnetUDPPacket(t, netip.MustParseAddr("100.127.0.1"),
+		netip.MustParseAddr("203.0.113.8"), 40001, 80, []byte("other"))
+	if err := mux.SetRoutes(routes, nil, "", false); err != nil {
+		t.Fatal(err)
+	}
+	result, err := mux.FromHost(conflictPacket)
+	if err != nil || result.Action != TailnetPause {
+		t.Fatalf("conflict pause = %+v %v", result, err)
+	}
+	if counters := mux.RouteCounters(conflictPrefix); counters.Paused != 1 {
+		t.Fatalf("conflict counters = %+v", counters)
+	}
+	if counters := mux.RouteCounters(otherPrefix); counters != (TailnetRouteCounters{}) {
+		t.Fatalf("other prefix changed during conflict pause = %+v", counters)
+	}
+	result, err = mux.FromHost(otherPacket)
+	if err != nil || result.Action != TailnetForward || result.Profile != "a" {
+		t.Fatalf("other route = %+v %v", result, err)
+	}
+	if _, err := queueA.Take(); err != nil {
+		t.Fatal(err)
+	}
+	if counters := mux.RouteCounters(conflictPrefix); counters.Paused != 1 || counters.Forwarded != 0 {
+		t.Fatalf("other route changed conflict counters = %+v", counters)
+	}
+	if counters := mux.RouteCounters(otherPrefix); counters.Forwarded != 1 {
+		t.Fatalf("other route counters = %+v", counters)
+	}
+
+	if err := mux.SetRoutes(routes, []TailnetChoice{{Prefix: conflictPrefix, Profile: "a"}}, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if counters := mux.RouteCounters(conflictPrefix); counters != (TailnetRouteCounters{}) {
+		t.Fatalf("route generation did not reset counters = %+v", counters)
+	}
+	result, err = mux.FromHost(conflictPacket)
+	if err != nil || result.Action != TailnetForward || result.Profile != "a" {
+		t.Fatalf("chosen route = %+v %v", result, err)
+	}
+	if _, err := queueA.Take(); err != nil {
+		t.Fatal(err)
+	}
+	if counters := mux.RouteCounters(conflictPrefix); counters.Forwarded != 1 || counters.Paused != 0 {
+		t.Fatalf("chosen route counters = %+v", counters)
+	}
+	if counters := mux.RouteCounters(otherPrefix); counters != (TailnetRouteCounters{}) {
+		t.Fatalf("unrelated prefix changed after choice = %+v", counters)
+	}
+	result, err = mux.FromHost(otherPacket)
+	if err != nil || result.Action != TailnetForward || result.Profile != "a" {
+		t.Fatalf("other route after choice = %+v %v", result, err)
+	}
+	if _, err := queueA.Take(); err != nil {
+		t.Fatal(err)
+	}
+	if counters := mux.RouteCounters(conflictPrefix); counters.Forwarded != 1 {
+		t.Fatalf("other route changed chosen-prefix counters = %+v", counters)
+	}
+
+	if err := mux.SetRoutes(nil, []TailnetChoice{{Prefix: conflictPrefix, Unroute: true}}, "", false); err != nil {
+		t.Fatal(err)
+	}
+	result, err = mux.FromHost(conflictPacket)
+	if err != nil || result.Action != TailnetHostRoute {
+		t.Fatalf("choice-only unroute = %+v %v", result, err)
+	}
+	if counters := mux.RouteCounters(conflictPrefix); counters.Unrouted != 1 {
+		t.Fatalf("choice-only unroute counters = %+v", counters)
+	}
+
+	broaderPrefix := netip.MustParsePrefix("198.51.0.0/16")
+	if err := mux.SetRoutes([]TailnetRoute{{"a", broaderPrefix}},
+		[]TailnetChoice{{Prefix: conflictPrefix, Unroute: true}}, "", false); err != nil {
+		t.Fatal(err)
+	}
+	result, err = mux.FromHost(conflictPacket)
+	if err != nil || result.Action != TailnetHostRoute {
+		t.Fatalf("specific choice-only unroute = %+v %v", result, err)
+	}
+	if counters := mux.RouteCounters(conflictPrefix); counters.Unrouted != 1 {
+		t.Fatalf("specific choice-only counters = %+v", counters)
+	}
+	if counters := mux.RouteCounters(broaderPrefix); counters != (TailnetRouteCounters{}) {
+		t.Fatalf("broader route counted despite specific unroute = %+v", counters)
+	}
+}
+
+func TestTailnetRouteCountersRecordQueueFailure(t *testing.T) {
+	mux := NewTailnetMux()
+	queue := mustTailnetProfile(t, mux, "a")
+	prefix := netip.MustParsePrefix("198.51.100.0/24")
+	if err := mux.SetRoutes([]TailnetRoute{{"a", prefix}}, nil, "", false); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < tailnetQueueLimit; i++ {
+		if err := queue.offer([]byte{byte(i)}); err != nil {
+			t.Fatalf("fill queue at %d: %v", i, err)
+		}
+	}
+	packet := tailnetUDPPacket(t, netip.MustParseAddr("100.127.0.1"),
+		netip.MustParseAddr("198.51.100.9"), 40000, 80, []byte("closed"))
+	result, err := mux.FromHost(packet)
+	if err != nil || result.Action != TailnetDrop {
+		t.Fatalf("closed queue = %+v %v", result, err)
+	}
+	if counters := mux.RouteCounters(prefix); counters.Dropped != 1 || counters.Forwarded != 0 {
+		t.Fatalf("queue failure counters = %+v", counters)
+	}
+}
+
+func TestTailnetDirectDestinationBypassesRouteCounters(t *testing.T) {
+	mux := NewTailnetMux()
+	queueA := mustTailnetProfile(t, mux, "a")
+	mustTailnetProfile(t, mux, "b")
+	lease, err := mux.Lease("a", "node-a", netip.MustParseAddr("100.64.0.8"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := netip.MustParsePrefix("100.127.0.0/16")
+	if err := mux.SetRoutes([]TailnetRoute{{"b", prefix}}, nil, "", false); err != nil {
+		t.Fatal(err)
+	}
+	packet := tailnetUDPPacket(t, netip.MustParseAddr("100.127.0.1"), lease.Effective,
+		40000, 80, []byte("direct"))
+	result, err := mux.FromHost(packet)
+	if err != nil || result.Action != TailnetForward || result.Profile != "a" {
+		t.Fatalf("direct destination = %+v %v", result, err)
+	}
+	if _, err := queueA.Take(); err != nil {
+		t.Fatal(err)
+	}
+	if counters := mux.RouteCounters(prefix); counters != (TailnetRouteCounters{}) {
+		t.Fatalf("direct destination changed route counters = %+v", counters)
 	}
 }
 

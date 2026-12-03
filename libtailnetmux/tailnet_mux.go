@@ -62,6 +62,14 @@ type TailnetChoice struct {
 	Unroute bool
 }
 
+// TailnetRouteCounters 统计一个路由前缀在当前路由代次的最终决策。
+type TailnetRouteCounters struct {
+	Forwarded uint64
+	Paused    uint64
+	Unrouted  uint64
+	Dropped   uint64
+}
+
 // tailnetFlowKey 记录主机出向流使用的地址形态，回包按同一形态返回，
 // 保证内核 socket 五元组匹配。peer 是档案内的规范地址。
 type tailnetFlowKey struct {
@@ -148,17 +156,19 @@ type TailnetMux struct {
 	readErrors    uint64
 	lastReadErrno uint64
 	flowVisible   map[tailnetFlowKey]netip.Addr
+	routeCounters map[netip.Prefix]TailnetRouteCounters
 }
 
 // NewTailnetMux 使用固定的有效地址池。主机 NAT 地址保留，不分配给节点。
 func NewTailnetMux() *TailnetMux {
 	return &TailnetMux{
-		profiles:    map[string]*tailnetProfile{},
-		leases:      map[tailnetLeaseKey]netip.Addr{},
-		flowVisible: map[tailnetFlowKey]netip.Addr{},
-		plan:        tailnetPlan{direct: map[netip.Addr]tailnetLeaseKey{}, choices: map[netip.Prefix]TailnetChoice{}},
-		next4:       binary.BigEndian.Uint32(netip.MustParseAddr("100.127.0.2").AsSlice()),
-		next6:       2,
+		profiles:      map[string]*tailnetProfile{},
+		leases:        map[tailnetLeaseKey]netip.Addr{},
+		flowVisible:   map[tailnetFlowKey]netip.Addr{},
+		routeCounters: map[netip.Prefix]TailnetRouteCounters{},
+		plan:          tailnetPlan{direct: map[netip.Addr]tailnetLeaseKey{}, choices: map[netip.Prefix]TailnetChoice{}},
+		next4:         binary.BigEndian.Uint32(netip.MustParseAddr("100.127.0.2").AsSlice()),
+		next6:         2,
 	}
 }
 
@@ -282,12 +292,14 @@ func (m *TailnetMux) Lease(profile, target string, canonical netip.Addr) (Tailne
 // SetRoutes 整体切换公告路由、冲突选择和唯一出口，不替换系统 TUN。
 func (m *TailnetMux) SetRoutes(routes []TailnetRoute, choices []TailnetChoice, exit string, exitReady bool) error {
 	normalized := make([]TailnetRoute, 0, len(routes))
+	routeCounters := make(map[netip.Prefix]TailnetRouteCounters, len(routes)+len(choices))
 	for _, route := range routes {
 		prefix := route.Prefix.Masked()
 		if route.Profile == "" || !prefix.IsValid() || prefix.Bits() == 0 {
 			return errTailnetInvalid
 		}
 		normalized = append(normalized, TailnetRoute{route.Profile, prefix})
+		routeCounters[prefix] = TailnetRouteCounters{}
 	}
 	selected := make(map[netip.Prefix]TailnetChoice, len(choices))
 	for _, choice := range choices {
@@ -299,6 +311,7 @@ func (m *TailnetMux) SetRoutes(routes []TailnetRoute, choices []TailnetChoice, e
 			return errTailnetConflict
 		}
 		selected[prefix] = TailnetChoice{prefix, choice.Profile, choice.Unroute}
+		routeCounters[prefix] = TailnetRouteCounters{}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -310,7 +323,40 @@ func (m *TailnetMux) SetRoutes(routes []TailnetRoute, choices []TailnetChoice, e
 	m.plan.exit = exit
 	m.plan.exitReady = exit != "" && exitReady
 	m.plan.generation++
+	m.routeCounters = routeCounters
 	return nil
+}
+
+// RouteCounters 返回指定前缀在当前路由代次的决策计数。
+func (m *TailnetMux) RouteCounters(prefix netip.Prefix) TailnetRouteCounters {
+	if !prefix.IsValid() {
+		return TailnetRouteCounters{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.routeCounters[prefix.Masked()]
+}
+
+func (m *TailnetMux) recordRouteDecisionLocked(generation uint64, prefix netip.Prefix, action TailnetAction) {
+	if !prefix.IsValid() || m.plan.generation != generation {
+		return
+	}
+	prefix = prefix.Masked()
+	counters, exists := m.routeCounters[prefix]
+	if !exists {
+		return
+	}
+	switch action {
+	case TailnetForward:
+		counters.Forwarded++
+	case TailnetPause:
+		counters.Paused++
+	case TailnetHostRoute:
+		counters.Unrouted++
+	case TailnetDrop:
+		counters.Dropped++
+	}
+	m.routeCounters[prefix] = counters
 }
 
 // Conflicts 返回尚无用户选择、由多个档案同时公告的前缀。
@@ -344,6 +390,8 @@ func (m *TailnetMux) FromHost(packet []byte) (TailnetResult, error) {
 	generation := plan.generation
 	var profile *tailnetProfile
 	var translated []byte
+	var routePrefix netip.Prefix
+	routeDecision := false
 	action := TailnetDrop
 	name := ""
 	if key, ok := plan.direct[destination]; ok {
@@ -353,7 +401,9 @@ func (m *TailnetMux) FromHost(packet []byte) (TailnetResult, error) {
 			action, name = TailnetForward, key.profile
 			m.rememberFlowLocked(key.profile, key.canonical, destination)
 		}
-	} else if _, choice, status := tailnetRouteDecision(plan, destination); status != "" {
+	} else if route, choice, status := tailnetRouteDecision(plan, destination); status != "" {
+		routePrefix = route.Prefix
+		routeDecision = true
 		action = status
 		if status == TailnetForward {
 			profile = m.profiles[choice.Profile]
@@ -411,15 +461,26 @@ func (m *TailnetMux) FromHost(packet []byte) (TailnetResult, error) {
 		if err := queue.offer(translated); err != nil {
 			m.mu.Lock()
 			m.dropped++
+			if routeDecision {
+				m.recordRouteDecisionLocked(generation, routePrefix, TailnetDrop)
+			}
 			m.mu.Unlock()
 			return TailnetResult{Action: TailnetDrop, Generation: generation}, nil
 		}
 		m.mu.Lock()
 		m.forwarded++
+		if routeDecision {
+			m.recordRouteDecisionLocked(generation, routePrefix, TailnetForward)
+		}
 		m.mu.Unlock()
-	} else if action == TailnetDrop {
+	} else {
 		m.mu.Lock()
-		m.dropped++
+		if action == TailnetDrop {
+			m.dropped++
+		}
+		if routeDecision {
+			m.recordRouteDecisionLocked(generation, routePrefix, action)
+		}
 		m.mu.Unlock()
 	}
 	return TailnetResult{action, name, translated, generation}, nil
@@ -680,6 +741,32 @@ func tailnetRouteDecision(plan tailnetPlan, destination netip.Addr) (TailnetRout
 		if route.Prefix.Bits() == selected.Prefix.Bits() {
 			owners[route.Profile] = struct{}{}
 		}
+	}
+	var unroutePrefix netip.Prefix
+	var unrouteChoice TailnetChoice
+	for prefix, choice := range plan.choices {
+		if !choice.Unroute || !prefix.Contains(destination) {
+			continue
+		}
+		// 选择前缀没有对应公告路由时仍需生效；若存在较具体公告，
+		// 仍按最长前缀优先处理。
+		announced := false
+		for _, route := range plan.routes {
+			if route.Prefix == prefix {
+				announced = true
+				break
+			}
+		}
+		if announced || (found && prefix.Bits() <= selected.Prefix.Bits()) {
+			continue
+		}
+		if !unroutePrefix.IsValid() || prefix.Bits() > unroutePrefix.Bits() {
+			unroutePrefix = prefix
+			unrouteChoice = choice
+		}
+	}
+	if unroutePrefix.IsValid() {
+		return TailnetRoute{Prefix: unroutePrefix}, unrouteChoice, TailnetHostRoute
 	}
 	if !found {
 		return TailnetRoute{}, TailnetChoice{}, ""

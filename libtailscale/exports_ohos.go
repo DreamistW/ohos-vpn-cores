@@ -460,6 +460,26 @@ func TsnetTailnetMuxCounters(forwarded, dropped, readPackets, readErrors, lastRe
 	return 0
 }
 
+// TsnetTailnetMuxRouteCounters 返回指定路由前缀的转发、暂停、不路由和丢弃计数。
+//
+//export TsnetTailnetMuxRouteCounters
+func TsnetTailnetMuxRouteCounters(prefix *C.char, forwarded, paused, unrouted, dropped *C.uint64_t) C.int {
+	if ohosTailnetOwner == nil || prefix == nil || forwarded == nil || paused == nil ||
+		unrouted == nil || dropped == nil {
+		return C.EBADF
+	}
+	routePrefix, err := netip.ParsePrefix(C.GoString(prefix))
+	if err != nil || !routePrefix.IsValid() {
+		return C.EINVAL
+	}
+	counters := ohosTailnetOwner.mux.RouteCounters(routePrefix.Masked())
+	*forwarded = C.uint64_t(counters.Forwarded)
+	*paused = C.uint64_t(counters.Paused)
+	*unrouted = C.uint64_t(counters.Unrouted)
+	*dropped = C.uint64_t(counters.Dropped)
+	return 0
+}
+
 // TsnetTailnetMuxSetSelf 在节点拿到尾网地址后更新档案身份，不重建系统 TUN。
 //
 //export TsnetTailnetMuxSetSelf
