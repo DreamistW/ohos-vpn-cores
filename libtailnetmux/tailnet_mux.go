@@ -264,6 +264,34 @@ func (m *TailnetMux) RemoveProfile(id string) error {
 	return nil
 }
 
+// ProfileCount reports the number of live queues owned by this mux.
+func (m *TailnetMux) ProfileCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.profiles)
+}
+
+// CloseProfiles forcibly closes every queue during full owner shutdown.
+// Normal profile removal must continue to use RemoveProfile so healthy peers remain online.
+func (m *TailnetMux) CloseProfiles() {
+	m.mu.Lock()
+	profiles := m.profiles
+	m.profiles = map[string]*tailnetProfile{}
+	m.profileOrder = nil
+	m.leases = map[tailnetLeaseKey]netip.Addr{}
+	m.flowVisible = map[tailnetFlowKey]netip.Addr{}
+	m.plan = tailnetPlan{
+		generation: m.plan.generation + 1,
+		direct:     map[netip.Addr]tailnetLeaseKey{},
+		choices:    map[netip.Prefix]TailnetChoice{},
+	}
+	m.routeCounters = map[netip.Prefix]TailnetRouteCounters{}
+	m.mu.Unlock()
+	for _, profile := range profiles {
+		profile.queue.Close()
+	}
+}
+
 // Lease 为同一档案、目标和规范地址返回稳定有效地址。
 func (m *TailnetMux) Lease(profile, target string, canonical netip.Addr) (TailnetLease, error) {
 	canonical = canonical.Unmap()

@@ -18,12 +18,13 @@ type tailnetSystemDevice interface {
 
 // TailnetOwner 独占一个系统设备，并把翻译后的流量送进各档案队列。
 type TailnetOwner struct {
-	mux     *TailnetMux
-	system  tailnetSystemDevice
-	once    sync.Once
-	done    chan struct{}
-	workers sync.WaitGroup
-	writes  chan []byte
+	mux      *TailnetMux
+	system   tailnetSystemDevice
+	once     sync.Once
+	done     chan struct{}
+	workers  sync.WaitGroup
+	writes   chan []byte
+	closeErr error
 }
 
 // NewTailnetOwner 记录系统设备的唯一所有者。调用方不得把同一设备交给 tsnet。
@@ -66,13 +67,23 @@ func (o *TailnetOwner) ReturnFromProfile(profileID string, packet []byte) error 
 
 // Close 关闭系统设备一次。移除档案不会调用这里。
 func (o *TailnetOwner) Close() error {
-	var err error
 	o.once.Do(func() {
 		close(o.done)
-		err = o.system.Close()
+		o.closeErr = o.system.Close()
 		o.workers.Wait()
 	})
-	return err
+	return o.closeErr
+}
+
+// Closed reports whether shutdown has begun. A failed system close must not be
+// mistaken for a usable owner or receive new profile queues.
+func (o *TailnetOwner) Closed() bool {
+	select {
+	case <-o.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (o *TailnetOwner) writeLoop() {

@@ -374,14 +374,14 @@ var ohosTailnetOwner *TailnetOwner
 //
 //export TsnetTailnetMuxOwned
 func TsnetTailnetMuxOwned() C.int {
-	if ohosTailnetOwner != nil {
+	if ohosTailnetOwner != nil && !ohosTailnetOwner.Closed() {
 		return 1
 	}
 	return 0
 }
 
 // TsnetTailnetMuxDetach 移除一个档案并关闭其队列，不触碰系统 TUN。
-// 调用方须先关闭该档案的 tsnet server。
+// Native 生命周期锁内先调用本函数，再关闭该档案的 tsnet server，避免读循环等待队列。
 //
 //export TsnetTailnetMuxDetach
 func TsnetTailnetMuxDetach(profile *C.char) C.int {
@@ -393,8 +393,30 @@ func TsnetTailnetMuxDetach(profile *C.char) C.int {
 		return C.EINVAL
 	}
 	if err := ohosTailnetOwner.mux.RemoveProfile(name); err != nil {
-		return C.ENOENT
+		if errors.Is(err, errTailnetMissing) {
+			// Detach is idempotent: an already-removed queue cannot retain a live server binding.
+			return 0
+		}
+		return C.EIO
 	}
+	return 0
+}
+
+// TsnetTailnetMuxShutdown closes all profile queues and releases the shared system TUN owner.
+// It is the full-stop path; normal profile changes must use TsnetTailnetMuxDetach.
+//
+//export TsnetTailnetMuxShutdown
+func TsnetTailnetMuxShutdown() C.int {
+	owner := ohosTailnetOwner
+	if owner == nil {
+		return 0
+	}
+	owner.mux.CloseProfiles()
+	err := owner.Close()
+	if err != nil {
+		return C.EIO
+	}
+	ohosTailnetOwner = nil
 	return 0
 }
 

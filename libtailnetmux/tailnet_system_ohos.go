@@ -71,11 +71,13 @@ func OwnOpenHarmonyTun(fd, mtu int) (*TailnetOwner, error) {
 		_ = system.Close()
 		return nil, err
 	}
+	owner.workers.Add(1)
 	go owner.pump()
 	return owner, nil
 }
 
 func (o *TailnetOwner) pump() {
+	defer o.workers.Done()
 	buffer := make([]byte, 65536)
 	for {
 		size, err := o.system.Read(buffer)

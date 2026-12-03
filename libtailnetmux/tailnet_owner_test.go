@@ -37,6 +37,9 @@ func TestTailnetOwnerKeepsOneSystemDevice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if owner.Closed() {
+		t.Fatal("new owner reported closed")
+	}
 	queueA := mustTailnetProfile(t, mux, "a")
 	queueB := mustTailnetProfile(t, mux, "b")
 	leaseA, err := mux.Lease("a", "node-a", netip.MustParseAddr("100.64.0.8"))
@@ -92,6 +95,9 @@ func TestTailnetOwnerKeepsOneSystemDevice(t *testing.T) {
 	if err := owner.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if !owner.Closed() {
+		t.Fatal("closed owner remained available")
+	}
 	if err := owner.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -106,5 +112,27 @@ func TestTailnetOwnerKeepsOneSystemDevice(t *testing.T) {
 	}
 	if leaseA.Effective == leaseB.Effective {
 		t.Fatal("leases collided")
+	}
+}
+
+func TestTailnetMuxCloseProfilesClosesAllQueues(t *testing.T) {
+	mux := NewTailnetMux()
+	queueA := mustTailnetProfile(t, mux, "a")
+	queueB := mustTailnetProfile(t, mux, "b")
+	if mux.ProfileCount() != 2 {
+		t.Fatalf("profile count before shutdown = %d", mux.ProfileCount())
+	}
+
+	mux.CloseProfiles()
+	if mux.ProfileCount() != 0 {
+		t.Fatalf("profile count after shutdown = %d", mux.ProfileCount())
+	}
+	for name, queue := range map[string]*TailnetQueue{"a": queueA, "b": queueB} {
+		if _, err := queue.Take(); err == nil {
+			t.Fatalf("profile %s queue remained open after shutdown", name)
+		}
+	}
+	if _, err := mux.AddProfile("a", netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("fd7a:115c:a1e0::1")); err != nil {
+		t.Fatalf("mux could not be reused after full shutdown: %v", err)
 	}
 }
