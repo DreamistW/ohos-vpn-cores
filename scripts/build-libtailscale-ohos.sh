@@ -6,7 +6,7 @@ set -euo pipefail
 [[ $# -eq 1 ]] || { echo "usage: $0 <locked-libtailscale-source-dir>" >&2; exit 2; }
 SOURCE=$(cd "$1" && pwd)
 source "$(dirname "${BASH_SOURCE[0]}")/core-build-env.sh"
-python3 - "$SOURCE" "$PROJECT_ROOT/patches/core-go1273.json" <<'PY'
+python3 - "$SOURCE" "$PROJECT_ROOT/patches/core-go1274.json" <<'PY'
 import hashlib,json,sys
 from pathlib import Path
 root=Path(sys.argv[1]); profile=json.loads(Path(sys.argv[2]).read_bytes())
@@ -19,8 +19,8 @@ for name,digest in expected.items():
 PY
 python3 "$PROJECT_ROOT/scripts/core_profile.py" apply "$SOURCE" --component dependencies
 cd "$SOURCE"
-test "$("$GOROOT/bin/go" list -m -f '{{.Version}}' tailscale.com)" = v1.104.5
-test "$("$GOROOT/bin/go" list -m -f '{{.Version}}' github.com/tailscale/wireguard-go)" = v0.0.0-20260928213032-417aef361226
+test "$("$GOROOT/bin/go" list -m -f '{{.Version}}' tailscale.com)" = v1.106.4
+test "$("$GOROOT/bin/go" list -m -f '{{.Version}}' github.com/tailscale/wireguard-go)" = v0.0.0-20261204003109-5d2f71d36889
 "$GOROOT/bin/go" mod download tailscale.com github.com/tailscale/wireguard-go
 TAILSCALE_SOURCE=$("$GOROOT/bin/go" list -m -f '{{.Dir}}' tailscale.com)
 WIREGUARD_SOURCE=$("$GOROOT/bin/go" list -m -f '{{.Dir}}' github.com/tailscale/wireguard-go)

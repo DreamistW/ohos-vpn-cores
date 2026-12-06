@@ -127,7 +127,7 @@
     },
     {
       "module": "github.com/klauspost/compress",
-      "version": "v1.20.0",
+      "version": "v1.20.2",
       "notices": [
         {
           "file": "github.com__klauspost__compress/LICENSE",
@@ -221,7 +221,7 @@
     },
     {
       "module": "github.com/tailscale/wireguard-go",
-      "version": "v0.0.0-20260928213032-417aef361226",
+      "version": "v0.0.0-20261204003109-5d2f71d36889",
       "notices": [
         {
           "file": "github.com__tailscale__wireguard-go/LICENSE",
@@ -265,7 +265,7 @@
     },
     {
       "module": "golang.org/x/crypto",
-      "version": "v0.58.0",
+      "version": "v0.59.0",
       "notices": [
         {
           "file": "golang.org__x__crypto/LICENSE",
@@ -293,7 +293,7 @@
     },
     {
       "module": "golang.org/x/net",
-      "version": "v0.60.0",
+      "version": "v0.62.0",
       "notices": [
         {
           "file": "golang.org__x__net/LICENSE",
@@ -317,7 +317,7 @@
     },
     {
       "module": "golang.org/x/sync",
-      "version": "v0.24.0",
+      "version": "v0.25.0",
       "notices": [
         {
           "file": "golang.org__x__sync/LICENSE",
@@ -331,7 +331,7 @@
     },
     {
       "module": "golang.org/x/sys",
-      "version": "v0.49.0",
+      "version": "v0.50.0",
       "notices": [
         {
           "file": "golang.org__x__sys/LICENSE",
@@ -345,7 +345,7 @@
     },
     {
       "module": "golang.org/x/term",
-      "version": "v0.47.0",
+      "version": "v0.48.0",
       "notices": [
         {
           "file": "golang.org__x__term/LICENSE",
@@ -359,7 +359,7 @@
     },
     {
       "module": "golang.org/x/text",
-      "version": "v0.43.0",
+      "version": "v0.44.0",
       "notices": [
         {
           "file": "golang.org__x__text/LICENSE",
@@ -387,7 +387,7 @@
     },
     {
       "module": "gvisor.dev/gvisor",
-      "version": "v0.0.0-20260915211658-a6f909f08a72",
+      "version": "v0.0.0-20261117040555-0303b2605d5e",
       "notices": [
         {
           "file": "gvisor.dev__gvisor/AUTHORS",
@@ -401,7 +401,7 @@
     },
     {
       "module": "tailscale.com",
-      "version": "v1.104.5",
+      "version": "v1.106.4",
       "notices": [
         {
           "file": "tailscale.com/LICENSE",
@@ -415,7 +415,7 @@
     },
     {
       "module": "golang/go",
-      "version": "go1.27.3",
+      "version": "go1.27.4",
       "notices": [
         {
           "file": "golang__go/LICENSE",

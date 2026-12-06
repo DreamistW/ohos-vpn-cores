@@ -8,7 +8,7 @@
  	"net/netip"
  	"os"
  	"reflect"
-@@ -673,7 +674,9 @@
+@@ -680,7 +681,9 @@
  
  	c.logf("doLogin(regen=%v, hasUrl=%v)", regen, opt.URL != "")
  	if serverKey.IsZero() {
@@ -19,7 +19,7 @@
  		if err != nil && c.interceptedDial != nil && c.interceptedDial.Load() {
  			c.health.SetUnhealthy(macOSScreenTime, nil)
  		} else {
-@@ -814,7 +817,8 @@
+@@ -817,7 +820,8 @@
  	if err != nil {
  		return regen, opt.URL, nil, err
  	}
@@ -29,7 +29,7 @@
  	if err != nil {
  		return regen, opt.URL, nil, err
  	}
-@@ -822,6 +826,7 @@
+@@ -825,6 +829,7 @@
  	ts2021.AddLBHeader(req, request.NodeKey)
  
  	res, err := httpc.Do(req)
@@ -37,7 +37,7 @@
  	if err != nil {
  		return regen, opt.URL, nil, fmt.Errorf("register request: %w", err)
  	}
-@@ -1190,13 +1195,15 @@
+@@ -1194,13 +1199,15 @@
  		}
  	}()
  
@@ -54,7 +54,7 @@
  	if err != nil {
  		vlogf("netmap: Do: %v", err)
  		return err
-@@ -2006,3 +2013,32 @@
+@@ -2018,3 +2025,32 @@
  	metricSetDNS      = clientmetric.NewCounter("controlclient_setdns")
  	metricSetDNSError = clientmetric.NewCounter("controlclient_setdns_error")
  )
@@ -89,7 +89,7 @@
 +}
 --- a/ipn/ipnlocal/local.go
 +++ b/ipn/ipnlocal/local.go
-@@ -243,6 +243,8 @@
+@@ -257,6 +257,8 @@
  // into LocalBackend to advance the state machine, and advancing the
  // state machine generates events back out to zero or more components.
  type LocalBackend struct {
@@ -98,7 +98,7 @@
  	// Elements that are thread-safe or constant after construction.
  	ctx         context.Context         // canceled by [LocalBackend.Shutdown]
  	ctxCancel   context.CancelCauseFunc // cancels ctx
-@@ -1514,6 +1516,7 @@
+@@ -1563,6 +1565,7 @@
  		s.Version = version.Long()
  		s.TUN = !b.sys.IsNetstack()
  		s.BackendState = b.state.String()
@@ -106,7 +106,7 @@
  		s.AuthURL = b.authURL
  		if prefs := b.pm.CurrentPrefs(); prefs.Valid() && prefs.AutoUpdate().Check {
  			s.ClientVersion = b.lastClientVersion
-@@ -2055,6 +2058,7 @@
+@@ -2138,6 +2141,7 @@
  			oldPeers = cn.Peers()
  		}
  		b.setNetMapLocked(st.NetMap)
@@ -114,7 +114,7 @@
  		b.updateFilterLocked(prefs.View())
  	}
  
-@@ -7025,6 +7029,7 @@
+@@ -7384,6 +7388,7 @@
  // b.mu must be held.
  func (b *LocalBackend) setControlClientLocked(cc controlclient.Client) {
  	b.cc = cc
@@ -124,7 +124,7 @@
  
 --- a/ipn/ipnlocal/node_backend.go
 +++ b/ipn/ipnlocal/node_backend.go
-@@ -1624,7 +1624,13 @@
+@@ -1679,7 +1679,13 @@
  			} else {
  				// If no default global resolvers with the override
  				// are configured, configure the exit node's resolver.
@@ -153,7 +153,7 @@
  
 --- a/net/dns/manager.go
 +++ b/net/dns/manager.go
-@@ -375,7 +375,7 @@
+@@ -378,7 +378,7 @@
  		// case where cfg is entirely zero, in which case these
  		// configs clear all Tailscale DNS settings.
  		return rcfg, ocfg, nil
@@ -216,7 +216,7 @@
  	"tailscale.com/net/tsdial"
  	"tailscale.com/syncs"
  	"tailscale.com/types/dnstype"
-@@ -615,7 +616,24 @@
+@@ -630,7 +631,24 @@
  				if !strings.HasPrefix(netw, "tcp") {
  					return nil, fmt.Errorf("unexpected network %q", netw)
  				}
@@ -242,10 +242,10 @@
  			},
  			TLSClientConfig: tlsConfig,
  		},
-@@ -681,6 +699,11 @@
+@@ -705,6 +723,11 @@
  //
  // send expects the reply to have the same txid as txidOut.
- func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDelay) (ret []byte, err error) {
+ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDelay) (ret *Response, err error) {
 +	defer func() {
 +		if err != nil {
 +			f.logf("forwarder.send(%q) failed: %v", rr.name.Addr, err)
@@ -254,7 +254,7 @@
  	if f.verboseFwd {
  		id := forwarderCount.Add(1)
  		domain, typ, _ := nameFromQuery(fq.packet)
-@@ -1035,6 +1058,33 @@
+@@ -1081,6 +1104,33 @@
  	}
  }
  
@@ -288,7 +288,7 @@
  func (f *forwarder) getDialerType() netx.DialFunc {
  	if ShouldUseRoutes(f.controlKnobs) {
  		return f.dialer.UserDial
-@@ -1178,6 +1228,9 @@
+@@ -1234,6 +1284,9 @@
  
  // resolvers returns the resolvers to use for domain.
  func (f *forwarder) resolvers(domain dnsname.FQDN) []resolverAndDelay {
@@ -373,7 +373,7 @@
  	"net/netip"
  	"runtime"
  	"strconv"
-@@ -94,7 +95,9 @@
+@@ -104,7 +105,9 @@
  	}
  
  	// The local resolver is not available on Android.
@@ -384,7 +384,7 @@
  		return false
  	}
  
-@@ -244,6 +247,14 @@
+@@ -258,6 +261,14 @@
  // If err is nil, ip will be non-nil. The v6 address may be nil even
  // with a nil error.
  func (r *Resolver) LookupIP(ctx context.Context, host string) (ip, v6 netip.Addr, allIPs []netip.Addr, err error) {
@@ -399,7 +399,7 @@
  	if r.SingleHostStaticResult != nil {
  		if r.SingleHost != host {
  			return zaddr, zaddr, nil, fmt.Errorf("dnscache: unexpected hostname %q doesn't match expected %q", host, r.SingleHost)
-@@ -675,7 +686,17 @@
+@@ -728,7 +739,17 @@
  
  		handshakeCtx, handshakeTimeoutCancel := context.WithTimeout(ctx, 5*time.Second)
  		defer handshakeTimeoutCancel()
@@ -496,7 +496,7 @@
  func defaultRouteFromNetlink() (d DefaultRouteDetails, err error) {
 --- a/net/netmon/netmon.go
 +++ b/net/netmon/netmon.go
-@@ -596,7 +596,13 @@
+@@ -604,7 +604,13 @@
  		if msg.ignore() {
  			continue
  		}
@@ -615,7 +615,7 @@
  	// UseNetstackForIP if non-nil is whether NetstackDialTCP (if
  	// it's non-nil) should be used to dial the provided IP.
  	UseNetstackForIP func(netip.Addr) bool
-@@ -699,7 +704,8 @@
+@@ -736,7 +741,8 @@
  	if err != nil {
  		return nil, fmt.Errorf("peerAPI dial requires ip:port, not name resolution: %w", err)
  	}
@@ -627,7 +627,7 @@
  		}
 --- a/tsnet/tsnet.go
 +++ b/tsnet/tsnet.go
-@@ -334,6 +334,22 @@
+@@ -357,6 +357,22 @@
  	// This field must be set before calling Start.
  	Tun tun.Device
  
@@ -650,8 +650,8 @@
  	initOnce            sync.Once
  	initErr             error
  	lb                  *ipnlocal.LocalBackend
-@@ -895,6 +911,8 @@
- 	s.dialer.SetBus(sys.Bus.Get())
+@@ -926,6 +942,8 @@
+ 	}
  	eng, err := wgengine.NewUserspaceEngine(tsLogf, wgengine.Config{
  		Tun:           s.Tun,
 +		TunFD:         s.TunFD,
@@ -659,8 +659,8 @@
  		EventBus:      sys.Bus.Get(),
  		ListenPort:    s.Port,
  		NetMon:        s.netMon,
-@@ -919,7 +937,7 @@
- 	}
+@@ -951,7 +969,7 @@
+ 	ns.SetMetricsRegistry(sys.UserMetricsRegistry())
  	sys.Tun.Get().Start()
  	sys.Set(ns)
 -	if s.Tun == nil {
@@ -668,7 +668,7 @@
  		// Only process packets in netstack when using the default fake TUN.
  		// When a TUN is provided, let packets flow through it instead.
  		ns.ProcessLocalIPs = true
-@@ -927,6 +945,7 @@
+@@ -959,6 +977,7 @@
  	} else {
  		// When using a TUN, check gVisor for registered endpoints to handle
  		// packets for tsnet listeners and outbound connection replies.
@@ -676,7 +676,7 @@
  		ns.CheckLocalTransportEndpoints = true
  	}
  	ns.GetTCPHandlerForFlow = s.getTCPHandlerForFlow
-@@ -934,8 +953,19 @@
+@@ -966,8 +985,19 @@
  	s.netstack = ns
  	s.dialer.UseNetstackForIP = func(ip netip.Addr) bool {
  		// s.lb is assigned below, before any dials can happen.
@@ -698,7 +698,7 @@
  	}
  	s.dialer.NetstackDialTCP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
  		// Note: don't just return ns.DialContextTCP or we'll return
-@@ -993,6 +1023,8 @@
+@@ -1029,6 +1059,8 @@
  	prefs.WantRunning = true
  	prefs.ControlURL = s.getControlURL()
  	prefs.RunWebClient = s.RunWebClient
@@ -709,7 +709,7 @@
  	if err != nil {
 --- a/wgengine/userspace.go
 +++ b/wgengine/userspace.go
-@@ -178,6 +178,12 @@
+@@ -179,6 +179,12 @@
  	// If nil, a fake Device that does nothing is used.
  	Tun tun.Device
  
@@ -722,7 +722,7 @@
  	// IsTAP is whether Tun is actually a TAP (Layer 2) device that'll
  	// require ethernet headers.
  	IsTAP bool
-@@ -319,6 +325,17 @@
+@@ -320,6 +326,17 @@
  		return nil, errors.New("NewUserspaceEngine: opts.Metrics is required, please pass a *usermetric.Registry")
  	}
  
@@ -740,7 +740,7 @@
  	if conf.Tun == nil {
  		logf("[v1] using fake (no-op) tun device")
  		conf.Tun = tstun.NewFake()
-@@ -412,7 +429,13 @@
+@@ -413,7 +430,13 @@
  	conf.Dialer.SetTUNName(tunName)
  	conf.Dialer.SetNetMon(e.netMon)
  	conf.Dialer.SetBus(e.eventBus)

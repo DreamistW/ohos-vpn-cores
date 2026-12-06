@@ -4,7 +4,7 @@ OpenHarmony / HarmonyOS arm64 的 Tailscale 与标准 WireGuard 适配。两个�
 
 ## 构建核心
 
-需要 Linux x86-64、Python 3、GNU patch、C 编译器与 OpenHarmony API 26 Native SDK。`DEVECO_CLI_CLT_PATH` 必须指向已安装的 CLT 根目录；脚本不会下载或重新分发 SDK。源码及版本由 `libtailscale/upstream.lock`、`patches/core-go1273.json` 锁定。
+需要 Linux x86-64、Python 3、GNU patch、C 编译器与 OpenHarmony API 26 Native SDK。`DEVECO_CLI_CLT_PATH` 必须指向已安装的 CLT 根目录。脚本不会下载或重新分发 SDK。源码及版本由 `libtailscale/upstream.lock`、`patches/core-go1274.json` 锁定。
 
 ```bash
 git clone git@github.com:DreamistW/ohos-vpn-cores.git

@@ -1,3 +1,3 @@
 module github.com/DreamistW/ohos-vpn-cores/bridge
 
-go 1.27.3
+go 1.27.4

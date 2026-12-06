@@ -30,7 +30,7 @@ def main():
         parser.add_argument('--' + argument, type=Path, required=True)
     args = parser.parse_args()
     core = Path(__file__).resolve().parents[1]
-    profile = json.loads((core / 'patches/core-go1273.json').read_bytes())
+    profile = json.loads((core / 'patches/core-go1274.json').read_bytes())
     output = core / 'third_party_licenses'
     modules = []
     metadata = subprocess.check_output([str(args.go_binary), 'version', '-m', str(args.binary)], text=True)

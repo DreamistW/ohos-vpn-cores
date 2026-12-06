@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 PROJECT = Path(__file__).resolve().parents[1]
-MANIFEST = PROJECT / "patches/core-go1273.json"
+MANIFEST = PROJECT / "patches/core-go1274.json"
 TOOLS = ("bin/go", "bin/gofmt", "pkg/tool/linux_amd64/compile",
          "pkg/tool/linux_amd64/link", "pkg/tool/linux_amd64/asm")
 
@@ -26,7 +26,7 @@ def sha256(data):
 def load_profile():
     """固定 profile 由仓库清单决定，不能根据本机版本自动降级。"""
     profile = json.loads(MANIFEST.read_bytes())
-    if profile.get("schema") != 1 or profile.get("profile") != "go1273-ts1045":
+    if profile.get("schema") != 1 or profile.get("profile") != "go1274-ts1064":
         raise ValueError("unsupported core profile")
     return profile
 

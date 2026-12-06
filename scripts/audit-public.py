@@ -11,7 +11,7 @@ import re
 
 def main():
     core = Path(__file__).resolve().parents[1]
-    profile_data = (core / 'patches/core-go1273.json').read_bytes()
+    profile_data = (core / 'patches/core-go1274.json').read_bytes()
     profile = json.loads(profile_data)
     lock = dict(line.split('=', 1) for line in (core / 'libtailscale/upstream.lock').read_text().splitlines() if '=' in line)
     assert hashlib.sha256(profile_data).hexdigest() == lock['core_profile_sha256']
