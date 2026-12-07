@@ -7,6 +7,7 @@ package main
 /*
 #include <errno.h>
 #include <stdint.h>
+#include <unistd.h>
 typedef void (*ohos_product_callback)(uint64_t token);
 static inline void call_product_callback(ohos_product_callback cb, uint64_t token) { cb(token); }
 */
@@ -18,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -31,6 +33,8 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 
+	// tsnet 不会主动注册 Taildrop；产品核心需要加载其 LocalAPI 和 PeerAPI。
+	_ "tailscale.com/feature/taildrop"
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
@@ -45,6 +49,88 @@ const (
 	maxOHOSLogBytes = 64 * 1024
 	ohosClientOS    = "OpenHarmony"
 )
+
+// TsnetTaildropList 返回当前档案的发送目标或收件箱，不经过系统网络。
+//
+//export TsnetTaildropList
+func TsnetTaildropList(sd C.int, inbox C.int, buf *C.char, buflen C.size_t) C.int {
+	s := getServer(sd)
+	if s == nil {
+		return C.EBADF
+	}
+	lc, err := s.s.LocalClient()
+	if err != nil {
+		return s.recErr(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	var entries any
+	if inbox != 0 {
+		entries, err = lc.WaitingFiles(ctx)
+	} else {
+		targets, listErr := lc.FileTargets(ctx)
+		err = listErr
+		type targetEntry struct {
+			ID   tailcfg.StableNodeID `json:"id"`
+			Name string               `json:"name"`
+		}
+		result := make([]targetEntry, 0, len(targets))
+		for _, target := range targets {
+			if target.Node != nil {
+				result = append(result, targetEntry{ID: target.Node.StableID, Name: target.Node.Name})
+			}
+		}
+		entries = result
+	}
+	if err != nil {
+		return s.recErr(err)
+	}
+	data, err := json.Marshal(entries)
+	if err != nil {
+		return s.recErr(err)
+	}
+	return copyCString(buf, buflen, string(data))
+}
+
+// TsnetTaildropTransfer 从调用者提供的 fd 发送文件，或将收件箱中的文件复制到 fd。
+// 接收时 target 为空；原件保留，直到调用者确认导出完成。
+//
+//export TsnetTaildropTransfer
+func TsnetTaildropTransfer(sd C.int, target *C.char, name *C.char, fd C.int, size C.int64_t) C.int {
+	s := getServer(sd)
+	if s == nil {
+		return C.EBADF
+	}
+	filename := C.GoString(name)
+	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, `/\`) {
+		return C.EINVAL
+	}
+	dup, err := C.dup(fd)
+	if dup < 0 {
+		return s.recErr(err)
+	}
+	file := os.NewFile(uintptr(dup), "taildrop-transfer")
+	defer file.Close()
+	lc, err := s.s.LocalClient()
+	if err != nil {
+		return s.recErr(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	if id := C.GoString(target); id != "" {
+		return s.recErr(lc.PushFile(ctx, tailcfg.StableNodeID(id), int64(size), filename, file))
+	}
+	source, length, err := lc.GetWaitingFile(ctx, filename)
+	if err != nil {
+		return s.recErr(err)
+	}
+	defer source.Close()
+	written, err := io.Copy(file, source)
+	if err == nil && length >= 0 && written != length {
+		err = io.ErrUnexpectedEOF
+	}
+	return s.recErr(err)
+}
 
 // vpnCoreBuildID 由锁定构建器注入，用于拒绝混用旧核心的设备证据。
 var vpnCoreBuildID = "unlocked"
