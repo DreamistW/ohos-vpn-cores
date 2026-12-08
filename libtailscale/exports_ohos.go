@@ -16,6 +16,8 @@ import "C"
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +25,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -33,6 +36,7 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 
+	"tailscale.com/client/tailscale/apitype"
 	// tsnet 不会主动注册 Taildrop；产品核心需要加载其 LocalAPI 和 PeerAPI。
 	_ "tailscale.com/feature/taildrop"
 	"tailscale.com/hostinfo"
@@ -94,6 +98,8 @@ func TsnetTaildropList(sd C.int, inbox C.int, buf *C.char, buflen C.size_t) C.in
 
 // TsnetTaildropTransfer 从调用者提供的 fd 发送文件，或将收件箱中的文件复制到 fd。
 // 接收时 target 为空；原件保留，直到调用者确认导出完成。
+// 旧诊断入口以展示名或内部 basename 调用接收：先按内部 basename 精确匹配，
+// 否则按侧车 displayName 解析到内部 basename 再做 I/O。
 //
 //export TsnetTaildropTransfer
 func TsnetTaildropTransfer(sd C.int, target *C.char, name *C.char, fd C.int, size C.int64_t) C.int {
@@ -120,7 +126,9 @@ func TsnetTaildropTransfer(sd C.int, target *C.char, name *C.char, fd C.int, siz
 	if id := C.GoString(target); id != "" {
 		return s.recErr(lc.PushFile(ctx, tailcfg.StableNodeID(id), int64(size), filename, file))
 	}
-	source, length, err := lc.GetWaitingFile(ctx, filename)
+	// 旧入口兼容：展示名先解析到内部 basename，找不到则按原样当作内部键。
+	storedName := ohosTaildropResolveStoredName(sd, lc, filename)
+	source, length, err := lc.GetWaitingFile(ctx, storedName)
 	if err != nil {
 		return s.recErr(err)
 	}
@@ -130,6 +138,1169 @@ func TsnetTaildropTransfer(sd C.int, target *C.char, name *C.char, fd C.int, siz
 		err = io.ErrUnexpectedEOF
 	}
 	return s.recErr(err)
+}
+
+// ohosTaildropResolveStoredName 把旧入口传入的名称解析为收件箱内部 basename。
+// 精确命中内部名时原样返回；否则按侧车 displayName 查找对应内部名。
+// 旧入口没有可取消语义，使用有界后台 context。
+func ohosTaildropResolveStoredName(sd C.int, lc ohosTaildropLocalAPI, name string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	entries, err := ohosTaildropReadInboxEntries(ctx, lc)
+	if err != nil {
+		return name
+	}
+	for _, entry := range entries {
+		if entry.Name == name {
+			return name
+		}
+	}
+	for _, file := range ohosTaildropInboxSnapshot(sd, ohosTaildropStateDir(sd), entries) {
+		if file.Name == name {
+			return file.StoredName
+		}
+	}
+	return name
+}
+
+const (
+	maxTaildropNameBytes = 255
+	// 内部 basename 由上游按 "展示名.StableNodeID.partial" 等规则生成，
+	// 可能超过展示名上限，因此单独放宽；仍然拒绝路径分隔符与 NUL。
+	maxTaildropStoredNameBytes = 512
+	maxTaildropReceiveIDLen    = 96
+	ohosTaildropSpoolDir       = "taildrop-spool"
+)
+
+// validTaildropFilename 只接受单段文件名，拒绝目录穿越与 NUL。
+func validTaildropFilename(name string) bool {
+	if name == "" || name == "." || name == ".." || len(name) > maxTaildropNameBytes {
+		return false
+	}
+	return !strings.ContainsAny(name, "/\\") && !strings.ContainsRune(name, 0)
+}
+
+// validTaildropStoredName 校验收件箱内部 basename：单段、无 NUL，上限放宽。
+func validTaildropStoredName(name string) bool {
+	if name == "" || len(name) > maxTaildropStoredNameBytes {
+		return false
+	}
+	return !strings.ContainsAny(name, "/\\") && !strings.ContainsRune(name, 0)
+}
+
+// validTaildropReceiveID 允许侧车生成的随机接收 ID 与本进程合成 ID。
+func validTaildropReceiveID(id string) bool {
+	if id == "" || len(id) > maxTaildropReceiveIDLen {
+		return false
+	}
+	for index := 0; index < len(id); index++ {
+		value := id[index]
+		if !((value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
+			(value >= '0' && value <= '9') || value == '-' || value == '_' || value == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// ohosTaildropError 把本次调用的错误写入调用方缓冲，避免并发请求互相覆盖
+// 会话级 lastError。文本只包含文件名与错误原因，不含收件内容。
+func ohosTaildropError(buf *C.char, buflen C.size_t, err error) C.int {
+	if buf != nil && buflen > 0 {
+		message := ""
+		if err != nil {
+			message = strings.NewReplacer("\r", " ", "\n", " ").Replace(err.Error())
+		}
+		copyCString(buf, buflen, message)
+	}
+	if err == nil {
+		return 0
+	}
+	return C.EIO
+}
+
+// ohosTaildropFailErrno 在已确定 errno 语义时返回该 errno，同时携带文本。
+func ohosTaildropFailErrno(buf *C.char, buflen C.size_t, code C.int, err error) C.int {
+	if buf != nil && buflen > 0 {
+		message := ""
+		if err != nil {
+			message = strings.NewReplacer("\r", " ", "\n", " ").Replace(err.Error())
+		}
+		copyCString(buf, buflen, message)
+	}
+	return code
+}
+
+// ohosTaildropInboxID 生成后备收件标识：当侧车没有真实接收 ID 时使用。
+// 只用名称/大小会无法区分“同名重新发送”，因此再叠加同名重复序号与该
+// (name,size) 的确认代数：确认删除一次就换新标识。
+type ohosTaildropInboxIDs struct {
+	ids      map[string]string
+	ackEpoch map[string]uint64
+}
+
+var ohosTaildropInbox = struct {
+	sync.Mutex
+	byServer map[C.int]*ohosTaildropInboxIDs
+}{byServer: make(map[C.int]*ohosTaildropInboxIDs)}
+
+func ohosTaildropIDs(sd C.int) *ohosTaildropInboxIDs {
+	entry := ohosTaildropInbox.byServer[sd]
+	if entry == nil {
+		entry = &ohosTaildropInboxIDs{ids: make(map[string]string), ackEpoch: make(map[string]uint64)}
+		ohosTaildropInbox.byServer[sd] = entry
+	}
+	return entry
+}
+
+func ohosTaildropSlot(name string, size int64) string {
+	return fmt.Sprintf("%s\x00%d", name, size)
+}
+
+func ohosTaildropFileID(sd C.int, name string, size int64, occurrence int) string {
+	ohosTaildropInbox.Lock()
+	defer ohosTaildropInbox.Unlock()
+	entry := ohosTaildropIDs(sd)
+	slot := ohosTaildropSlot(name, size)
+	base := fmt.Sprintf("%s\x00%d", slot, occurrence)
+	composite := fmt.Sprintf("%s\x00%d", base, entry.ackEpoch[slot])
+	if id, ok := entry.ids[composite]; ok {
+		return id
+	}
+	digest := sha256.Sum256([]byte(composite))
+	id := "f" + hex.EncodeToString(digest[:8])
+	entry.ids[composite] = id
+	return id
+}
+
+// ohosTaildropForgetInboxEntry 在确认删除后轮换该 (name,size) 的代数。
+func ohosTaildropForgetInboxEntry(sd C.int, name string, size int64) {
+	ohosTaildropInbox.Lock()
+	defer ohosTaildropInbox.Unlock()
+	entry := ohosTaildropIDs(sd)
+	slot := ohosTaildropSlot(name, size)
+	entry.ackEpoch[slot]++
+	prefix := slot + "\x00"
+	for key := range entry.ids {
+		if strings.HasPrefix(key, prefix) {
+			delete(entry.ids, key)
+		}
+	}
+}
+
+// 上游 Taildrop 在发布完整文件前写入来源侧车。遗留文件没有侧车时，
+// 报告 originKnown=false，避免把账号名误作来源。
+const (
+	ohosTaildropOriginFile    = "taildrop-origin.json"
+	ohosTaildropOriginVersion = 1
+)
+
+// 每个 server 的状态目录由宿主显式登记，用于定位侧车；未登记则禁用来源解析。
+var ohosTaildropStateDirs = struct {
+	sync.Mutex
+	byServer map[C.int]string
+}{byServer: make(map[C.int]string)}
+
+// TsnetSetTaildropStateDir 由宿主在启动后登记该 server 的持久状态目录。
+// 目录用于读取上游封包写下的来源侧车，不存放任何密钥。
+//
+//export TsnetSetTaildropStateDir
+func TsnetSetTaildropStateDir(sd C.int, dir *C.char, errbuf *C.char, errlen C.size_t) C.int {
+	if getServer(sd) == nil {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EBADF, errors.New("taildrop server is not open"))
+	}
+	if dir == nil {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("taildrop state directory is missing"))
+	}
+	value := strings.TrimSpace(C.GoString(dir))
+	if value == "" {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("taildrop state directory is empty"))
+	}
+	ohosTaildropStateDirs.Lock()
+	ohosTaildropStateDirs.byServer[sd] = value
+	ohosTaildropStateDirs.Unlock()
+	return 0
+}
+
+func ohosTaildropStateDir(sd C.int) string {
+	ohosTaildropStateDirs.Lock()
+	defer ohosTaildropStateDirs.Unlock()
+	return ohosTaildropStateDirs.byServer[sd]
+}
+
+type ohosTaildropOriginEntry struct {
+	ReceiveID string `json:"receiveId"`
+	// StoredName 是 WaitingFile.Name，即不可复用的内部 basename；
+	// 导出与 ack 的所有 I/O 都必须用它，不能用展示名。
+	StoredName string `json:"storedName"`
+	// DisplayName 是发送方原始文件名，仅用于展示。
+	DisplayName string `json:"displayName"`
+	// Name 兼容早期 schema（当时它既当展示名又当查找键）。
+	Name       string `json:"name"`
+	StableID   string `json:"stableId"`
+	Sender     string `json:"sender"`
+	ReceivedAt int64  `json:"receivedAt"`
+	Size       int64  `json:"size"`
+	MTimeNS    int64  `json:"mtimeNs"`
+}
+
+// ohosTaildropStoredName 返回内部 basename；旧 schema 用 Name 充当该角色。
+func (entry ohosTaildropOriginEntry) ohosTaildropStoredName() string {
+	if entry.StoredName != "" {
+		return entry.StoredName
+	}
+	return entry.Name
+}
+
+// ohosTaildropDisplayName 返回展示名；旧 schema 只有 Name。
+func (entry ohosTaildropOriginEntry) ohosTaildropDisplayName() string {
+	if entry.DisplayName != "" {
+		return entry.DisplayName
+	}
+	return entry.Name
+}
+
+// ohosTaildropReceivedAt 归一化接收时间（毫秒），旧 schema 用 mtimeNs。
+func (entry ohosTaildropOriginEntry) ohosTaildropReceivedAt() int64 {
+	if entry.ReceivedAt > 0 {
+		return entry.ReceivedAt
+	}
+	if entry.MTimeNS > 0 {
+		return entry.MTimeNS / int64(time.Millisecond)
+	}
+	return 0
+}
+
+type ohosTaildropOriginDB struct {
+	Version int                       `json:"version"`
+	Files   []ohosTaildropOriginEntry `json:"files"`
+}
+
+// 已确认接收 ID 由核心持久化：删除原件后同名新到达不会再复用旧来源，
+// 进程重启后同样有效。只保存不透明的接收 ID，不含文件名或发送方信息。
+const (
+	ohosTaildropAckedFile    = "taildrop-acked.json"
+	ohosTaildropAckedVersion = 1
+	ohosTaildropMaxAckedIDs  = 4096
+)
+
+// 已确认集合写入去重与上限保留。ack 时仅记录不透明接收 ID。
+
+type ohosTaildropAckedDB struct {
+	Version    int      `json:"version"`
+	ReceiveIDs []string `json:"receiveIds"`
+}
+
+var ohosTaildropAcked = struct {
+	sync.Mutex
+	byStateDir map[string]map[string]struct{}
+}{byStateDir: make(map[string]map[string]struct{})}
+
+func ohosTaildropAckedPath(stateDir string) string {
+	if stateDir == "" {
+		return ""
+	}
+	return filepath.Join(stateDir, ohosTaildropAckedFile)
+}
+
+// ohosTaildropAckedSetLocked 需持有 ohosTaildropAcked 锁。
+func ohosTaildropAckedSetLocked(stateDir string) map[string]struct{} {
+	if set, ok := ohosTaildropAcked.byStateDir[stateDir]; ok {
+		return set
+	}
+	set := make(map[string]struct{})
+	if path := ohosTaildropAckedPath(stateDir); path != "" {
+		if data, err := os.ReadFile(path); err == nil {
+			var db ohosTaildropAckedDB
+			if json.Unmarshal(data, &db) == nil && db.Version == ohosTaildropAckedVersion {
+				for _, id := range db.ReceiveIDs {
+					set[id] = struct{}{}
+				}
+			}
+		}
+	}
+	ohosTaildropAcked.byStateDir[stateDir] = set
+	return set
+}
+
+// ohosTaildropMarkAcked 记录并持久化已确认接收 ID；写入失败不影响 ack 结果，
+// 只可能让重启后多显示一次已导入条目，产品侧仍按自身记录去重。
+func ohosTaildropMarkAcked(stateDir, receiveID string) {
+	if stateDir == "" || receiveID == "" {
+		return
+	}
+	ohosTaildropAcked.Lock()
+	defer ohosTaildropAcked.Unlock()
+	set := ohosTaildropAckedSetLocked(stateDir)
+	if _, exists := set[receiveID]; exists {
+		return
+	}
+	set[receiveID] = struct{}{}
+	slice := make([]string, 0, len(set))
+	for id := range set {
+		slice = append(slice, id)
+	}
+	// 超上限时丢弃一部分（排序后截断），保证有界。
+	if len(slice) > ohosTaildropMaxAckedIDs {
+		sort.Strings(slice)
+		for _, id := range slice[:len(slice)-ohosTaildropMaxAckedIDs] {
+			delete(set, id)
+		}
+		slice = slice[len(slice)-ohosTaildropMaxAckedIDs:]
+	}
+	db := ohosTaildropAckedDB{Version: ohosTaildropAckedVersion, ReceiveIDs: slice}
+	if data, err := json.Marshal(db); err == nil {
+		_ = os.WriteFile(ohosTaildropAckedPath(stateDir), data, 0o600)
+	}
+}
+
+func ohosTaildropIsAcked(stateDir, receiveID string) bool {
+	if stateDir == "" || receiveID == "" {
+		return false
+	}
+	ohosTaildropAcked.Lock()
+	defer ohosTaildropAcked.Unlock()
+	_, ok := ohosTaildropAckedSetLocked(stateDir)[receiveID]
+	return ok
+}
+
+// ohosTaildropOriginPath 返回侧车路径；stateDir 为空时禁用来源解析。
+func ohosTaildropOriginPath(stateDir string) string {
+	if stateDir == "" {
+		return ""
+	}
+	return filepath.Join(stateDir, ohosTaildropOriginFile)
+}
+
+// ohosTaildropLoadOrigin 读取侧车。损坏或版本不符时按“无来源”处理，
+// 不能让来源缺失阻断收件列表与导出。
+func ohosTaildropLoadOrigin(stateDir string) []ohosTaildropOriginEntry {
+	path := ohosTaildropOriginPath(stateDir)
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var db ohosTaildropOriginDB
+	if err := json.Unmarshal(data, &db); err != nil || db.Version != ohosTaildropOriginVersion {
+		return nil
+	}
+	// 按接收时间升序，保证同名条目按到达顺序对应内部 basename。
+	sort.SliceStable(db.Files, func(i, j int) bool {
+		return db.Files[i].ohosTaildropReceivedAt() < db.Files[j].ohosTaildropReceivedAt()
+	})
+	return db.Files
+}
+
+// ohosTaildropInboxFile 是列表、导出与确认共用的收件视图。
+//
+// StoredName 是 WaitingFile.Name（内部 basename，I/O 与匹配唯一依据）；
+// Name 是展示名（有侧车时为发送方原始文件名，否则回退为 StoredName）。
+type ohosTaildropInboxFile struct {
+	ID          string
+	StoredName  string
+	Name        string
+	Size        int64
+	OriginKnown bool
+	Origin      string
+	OriginID    string
+	ReceivedAt  int64
+}
+
+// ohosTaildropInboxSnapshot 合并上游收件条目与侧车来源。
+//
+// 侧车以内部 basename 为主键匹配：命中则采用真实接收 ID、展示名与发送方；
+// 未命中（旧核心或侧车缺失）时回退到 (basename,size,重复序号) 合成标识，
+// 展示名与内部名相同，且 originKnown=false，绝不猜测来源。
+func ohosTaildropInboxSnapshot(sd C.int, stateDir string, entries []ohosTaildropInboxEntry) []ohosTaildropInboxFile {
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Name == entries[j].Name {
+			return entries[i].Size < entries[j].Size
+		}
+		return entries[i].Name < entries[j].Name
+	})
+	origins := ohosTaildropLoadOrigin(stateDir)
+	byStored := make(map[string][]ohosTaildropOriginEntry)
+	for _, origin := range origins {
+		key := origin.ohosTaildropStoredName()
+		if key != "" {
+			byStored[key] = append(byStored[key], origin)
+		}
+	}
+	occurrence := 0
+	result := make([]ohosTaildropInboxFile, 0, len(entries))
+	for index, entry := range entries {
+		if index > 0 && entries[index-1].Name == entry.Name && entries[index-1].Size == entry.Size {
+			occurrence++
+		} else {
+			occurrence = 0
+		}
+		file := ohosTaildropInboxFile{
+			ID:         ohosTaildropFileID(sd, entry.Name, entry.Size, occurrence),
+			StoredName: entry.Name,
+			Name:       entry.Name,
+			Size:       entry.Size,
+		}
+		// 内部 basename 唯一；多条同键侧车按 mtime 升序取最早的未确认记录。
+		for _, origin := range byStored[entry.Name] {
+			if origin.ReceiveID == "" || ohosTaildropIsAcked(stateDir, origin.ReceiveID) {
+				continue
+			}
+			if origin.Size > 0 && origin.Size != entry.Size {
+				continue
+			}
+			file.ID = origin.ReceiveID
+			if display := origin.ohosTaildropDisplayName(); display != "" {
+				file.Name = display
+			}
+			file.ReceivedAt = origin.ohosTaildropReceivedAt()
+			if origin.StableID != "" || origin.Sender != "" {
+				file.OriginKnown = true
+				file.Origin = origin.Sender
+				file.OriginID = origin.StableID
+			}
+			break
+		}
+		result = append(result, file)
+	}
+	return result
+}
+
+// ohosTaildropFindInboxFile 按标识查找当前收件条目。
+// 匹配同时校验接收 ID 与内部 basename，展示名不参与 I/O 决策。
+func ohosTaildropFindInboxFile(sd C.int, stateDir string, entries []ohosTaildropInboxEntry, id, storedName string) (ohosTaildropInboxFile, bool) {
+	for _, file := range ohosTaildropInboxSnapshot(sd, stateDir, entries) {
+		if file.StoredName == storedName && file.ID == id {
+			return file, true
+		}
+	}
+	// 旧诊断入口按展示名查找：侧车提供展示名时允许用展示名解析到内部键。
+	for _, file := range ohosTaildropInboxSnapshot(sd, stateDir, entries) {
+		if file.Name == storedName && file.ID == id {
+			return file, true
+		}
+	}
+	return ohosTaildropInboxFile{}, false
+}
+
+// 每个进行中的操作在进入任何阻塞预检之前登记可取消 context。
+// 键为 sd + "\x00" + opID，避免不同会话的同名操作互相取消或占位。
+// Native 入队时会先用 TsnetTaildropReserve 预留令牌，因此取消永远能找到
+// 已登记的操作：不存在“取消早于 Go 登记”的窗口。
+type ohosTaildropTransfer struct {
+	sd       C.int
+	cancel   context.CancelFunc
+	ctx      context.Context
+	reserved bool
+}
+
+var ohosTaildropTransfers = struct {
+	sync.Mutex
+	byKey map[string]*ohosTaildropTransfer
+}{byKey: make(map[string]*ohosTaildropTransfer)}
+
+func ohosTaildropTransferKey(sd C.int, opID string) string {
+	return fmt.Sprintf("%d\x00%s", int(sd), opID)
+}
+
+// TsnetTaildropReserve 预留取消令牌。Native 在入队阶段（持生命周期锁）调用，
+// 使随后任意线程的 TsnetTaildropCancel 一定能中断该操作，包括尚未开始的。
+// 重复预留返回 EBUSY。
+//
+//export TsnetTaildropReserve
+func TsnetTaildropReserve(sd C.int, opID *C.char, errbuf *C.char, errlen C.size_t) C.int {
+	if getServer(sd) == nil {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EBADF, errors.New("taildrop server is not open"))
+	}
+	if opID == nil {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("taildrop operation id is missing"))
+	}
+	id := strings.TrimSpace(C.GoString(opID))
+	if !validTaildropReceiveID(id) {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("invalid taildrop operation id"))
+	}
+	key := ohosTaildropTransferKey(sd, id)
+	ohosTaildropTransfers.Lock()
+	defer ohosTaildropTransfers.Unlock()
+	if _, exists := ohosTaildropTransfers.byKey[key]; exists {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EBUSY,
+			errors.New("taildrop operation id is already in use"))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ohosTaildropTransfers.byKey[key] = &ohosTaildropTransfer{
+		sd: sd, cancel: cancel, ctx: ctx, reserved: true,
+	}
+	return 0
+}
+
+// reserveOHOSTaildropTransfer 取得操作的可取消父 context。
+//
+// 优先复用 Native 预留下的令牌（reserved=true），因此取消不会落空；
+// 未预留时（旧诊断入口等）自行登记。重复占用返回 EBUSY。
+// release 释放占位并取消 context；超时由调用方派生子 context 实现。
+func reserveOHOSTaildropTransfer(sd C.int, opID string) (context.Context, func(), C.int) {
+	key := ohosTaildropTransferKey(sd, opID)
+	ohosTaildropTransfers.Lock()
+	defer ohosTaildropTransfers.Unlock()
+	if entry, exists := ohosTaildropTransfers.byKey[key]; exists {
+		if !entry.reserved {
+			return nil, nil, C.EBUSY
+		}
+		// 预留令牌被正式操作接管，取消标记继续有效。
+		entry.reserved = false
+		return entry.ctx, func() {
+			ohosTaildropTransfers.Lock()
+			if current, ok := ohosTaildropTransfers.byKey[key]; ok && current == entry {
+				delete(ohosTaildropTransfers.byKey, key)
+			}
+			ohosTaildropTransfers.Unlock()
+			entry.cancel()
+		}, 0
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	entry := &ohosTaildropTransfer{sd: sd, cancel: cancel, ctx: ctx}
+	ohosTaildropTransfers.byKey[key] = entry
+	release := func() {
+		ohosTaildropTransfers.Lock()
+		if current, ok := ohosTaildropTransfers.byKey[key]; ok && current == entry {
+			delete(ohosTaildropTransfers.byKey, key)
+		}
+		ohosTaildropTransfers.Unlock()
+		cancel()
+	}
+	return ctx, release, 0
+}
+
+// releaseOHOSTaildropReservation 释放未被任何操作接管的预留令牌。
+func releaseOHOSTaildropReservation(sd C.int, opID string) {
+	key := ohosTaildropTransferKey(sd, opID)
+	ohosTaildropTransfers.Lock()
+	entry, ok := ohosTaildropTransfers.byKey[key]
+	reserved := ok && entry.reserved
+	if reserved {
+		delete(ohosTaildropTransfers.byKey, key)
+	}
+	ohosTaildropTransfers.Unlock()
+	if reserved {
+		entry.cancel()
+	}
+}
+
+// requestOHOSTaildropCancel 取消已登记（含仅预留）的操作。
+// 预留令牌同样会被取消，因此 detach/stop 不会漏掉“已入队但未开始”的任务。
+// 未登记返回 false。
+func requestOHOSTaildropCancel(sd C.int, opID string) bool {
+	key := ohosTaildropTransferKey(sd, opID)
+	ohosTaildropTransfers.Lock()
+	entry, ok := ohosTaildropTransfers.byKey[key]
+	ohosTaildropTransfers.Unlock()
+	if ok {
+		entry.cancel()
+	}
+	return ok
+}
+
+// ohosTaildropPrecheck 在进入阻塞调用前检查是否已请求取消或已超时。
+// 区分主动取消（context.Canceled）与超时（context.DeadlineExceeded），
+// 不依赖调用返回后再读 ctx.Err()。
+func ohosTaildropPrecheck(ctx context.Context) (C.int, error) {
+	if ctx == nil {
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return C.ECANCELED, context.Canceled
+		}
+		return C.EIO, err
+	}
+	return 0, nil
+}
+
+// 已排队的旧任务在档案关闭后仍应返回主动取消，不能落到重建后的会话。
+func ohosTaildropClosed(sd C.int, operation *C.char, buf *C.char, size C.size_t) C.int {
+	if operation != nil {
+		id := strings.TrimSpace(C.GoString(operation))
+		ohosTaildropTransfers.Lock()
+		entry := ohosTaildropTransfers.byKey[ohosTaildropTransferKey(sd, id)]
+		cancelled := entry != nil && errors.Is(entry.ctx.Err(), context.Canceled)
+		ohosTaildropTransfers.Unlock()
+		if cancelled {
+			return ohosTaildropFailErrno(buf, size, C.ECANCELED, context.Canceled)
+		}
+	}
+	return ohosTaildropFailErrno(buf, size, C.EBADF, errors.New("taildrop server is not open"))
+}
+
+// TsnetTaildropListJSON 返回指定会话的发送目标或收件箱元数据。
+//
+// targets：列出该账号全部节点（含不可接收），canReceive 由 FileTargets 的
+// StableID 集合决定，online/ipv4 来自同一控制面状态；不做名称或账号名推断。
+// inbox：逐条列出上游条目。storedName 是内部 basename（I/O 与 ack 唯一键），
+// name 是展示名；id 优先取上游封包侧车写入的真实接收 ID，缺失时回退为进程内
+// 合成标识；originKnown=false 表示来源未知，绝不以账号名冒充来源。
+//
+// opID 使该次查询同样可被 detach/stop 取消（sd+opID 独占登记）。
+// 本次调用的错误写入 errbuf，不使用会话级 lastError。
+//
+//export TsnetTaildropListJSON
+func TsnetTaildropListJSON(sd C.int, inbox C.int, opID *C.char, buf *C.char, buflen C.size_t,
+	errbuf *C.char, errlen C.size_t) C.int {
+	s := getServer(sd)
+	if s == nil {
+		return ohosTaildropClosed(sd, opID, errbuf, errlen)
+	}
+	if opID == nil {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("taildrop list operation id is missing"))
+	}
+	listID := strings.TrimSpace(C.GoString(opID))
+	if !validTaildropReceiveID(listID) {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("invalid taildrop operation id"))
+	}
+	lc, err := s.s.LocalClient()
+	if err != nil {
+		return ohosTaildropError(errbuf, errlen, err)
+	}
+	ctx, release, reserved := reserveOHOSTaildropTransfer(sd, listID)
+	if reserved != 0 {
+		return ohosTaildropFailErrno(errbuf, errlen, reserved,
+			errors.New("taildrop operation id is already in use"))
+	}
+	defer release()
+	if code, precheckErr := ohosTaildropPrecheck(ctx); precheckErr != nil {
+		return ohosTaildropFailErrno(errbuf, errlen, code, precheckErr)
+	}
+	listCtx, listCancel := context.WithTimeout(ctx, 8*time.Second)
+	defer listCancel()
+
+	type fileEntry struct {
+		// ID 是稳定接收标识（侧车真实 ID 或进程内合成）。
+		ID string `json:"id"`
+		// StoredName 是收件箱内部 basename，导出与 ack 的唯一 I/O 键。
+		StoredName string `json:"storedName"`
+		// Name 是展示名（发送方原始文件名）；来源未知时等于 StoredName。
+		Name        string `json:"name"`
+		Size        int64  `json:"size"`
+		OriginKnown bool   `json:"originKnown"`
+		Origin      string `json:"origin"`
+		OriginID    string `json:"originId"`
+		ReceivedAt  int64  `json:"receivedAt"`
+	}
+	type peerEntry struct {
+		ID         tailcfg.StableNodeID `json:"id"`
+		Name       string               `json:"name"`
+		DNSName    string               `json:"dnsName"`
+		IPv4       string               `json:"ipv4"`
+		Online     bool                 `json:"online"`
+		CanReceive bool                 `json:"canReceive"`
+	}
+	type payload struct {
+		Kind  string      `json:"kind"`
+		Files []fileEntry `json:"files,omitempty"`
+		Peers []peerEntry `json:"peers,omitempty"`
+	}
+	out := payload{Kind: "targets"}
+	if inbox != 0 {
+		out.Kind = "inbox"
+		entries, listErr := ohosTaildropReadInboxEntries(listCtx, lc)
+		if listErr != nil {
+			return ohosTaildropError(errbuf, errlen, listErr)
+		}
+		// 侧车存在时使用真实接收 ID、展示名与来源；否则回退到进程内合成标识。
+		files := ohosTaildropInboxSnapshot(sd, ohosTaildropStateDir(sd), entries)
+		out.Files = make([]fileEntry, 0, len(files))
+		for _, file := range files {
+			out.Files = append(out.Files, fileEntry{
+				ID:          file.ID,
+				StoredName:  file.StoredName,
+				Name:        file.Name,
+				Size:        file.Size,
+				OriginKnown: file.OriginKnown,
+				Origin:      file.Origin,
+				OriginID:    file.OriginID,
+				ReceivedAt:  file.ReceivedAt,
+			})
+		}
+	} else {
+		// 在线状态与 IPv4 来自同一控制面状态，避免按名称或账号名猜测来源。
+		status, statusErr := lc.Status(listCtx)
+		if statusErr != nil {
+			return ohosTaildropError(errbuf, errlen, statusErr)
+		}
+		targets, listErr := lc.FileTargets(listCtx)
+		if listErr != nil {
+			return ohosTaildropError(errbuf, errlen, listErr)
+		}
+		receivable := make(map[tailcfg.StableNodeID]struct{}, len(targets))
+		for _, target := range targets {
+			if target.Node != nil {
+				receivable[target.Node.StableID] = struct{}{}
+			}
+		}
+		out.Peers = make([]peerEntry, 0, len(status.Peer))
+		for _, nodeStatus := range status.Peer {
+			if nodeStatus == nil {
+				continue
+			}
+			peer := peerEntry{
+				ID:      nodeStatus.ID,
+				Name:    nodeStatus.HostName,
+				DNSName: strings.TrimSuffix(nodeStatus.DNSName, "."),
+			}
+			if peer.Name == "" {
+				peer.Name = peer.DNSName
+			}
+			_, peer.CanReceive = receivable[nodeStatus.ID]
+			peer.Online = nodeStatus.Online
+			for _, address := range nodeStatus.TailscaleIPs {
+				if address.Is4() {
+					peer.IPv4 = address.String()
+					break
+				}
+			}
+			out.Peers = append(out.Peers, peer)
+		}
+		sort.Slice(out.Peers, func(i, j int) bool {
+			if out.Peers[i].Name == out.Peers[j].Name {
+				return out.Peers[i].ID < out.Peers[j].ID
+			}
+			return out.Peers[i].Name < out.Peers[j].Name
+		})
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return ohosTaildropError(errbuf, errlen, err)
+	}
+	if result := copyCString(buf, buflen, string(encoded)); result != 0 {
+		return ohosTaildropFailErrno(errbuf, errlen, result, errors.New("taildrop list does not fit the output buffer"))
+	}
+	return 0
+}
+
+// TsnetTaildropSend 从调用者 fd 发送文件到显式指定目标。
+// opID 是调用方生成的稳定键（sd+opID 唯一），用于 TsnetTaildropCancel。
+// 取消通过 context 中断 HTTP/TLS 请求，两者都表现为 errors.Is(err, Canceled)。
+// PushFile 返回 nil 一律视为成功：即使取消与完成同时发生，也不能把已交付
+// 的文件报成取消。
+//
+//export TsnetTaildropSend
+func TsnetTaildropSend(sd C.int, opID *C.char, target *C.char, name *C.char,
+	fd C.int, size C.int64_t, errbuf *C.char, errlen C.size_t) C.int {
+	s := getServer(sd)
+	if s == nil {
+		return ohosTaildropClosed(sd, opID, errbuf, errlen)
+	}
+	if opID == nil || target == nil || name == nil {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("taildrop send arguments are incomplete"))
+	}
+	id := strings.TrimSpace(C.GoString(opID))
+	if !validTaildropReceiveID(id) {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("invalid taildrop operation id"))
+	}
+	filename := C.GoString(name)
+	if !validTaildropFilename(filename) {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("invalid taildrop file name"))
+	}
+	stableID := tailcfg.StableNodeID(strings.TrimSpace(C.GoString(target)))
+	if stableID == "" || size < 0 {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("invalid taildrop target or size"))
+	}
+	dup, err := C.dup(fd)
+	if dup < 0 {
+		return ohosTaildropError(errbuf, errlen, err)
+	}
+	file := os.NewFile(uintptr(dup), "taildrop-send")
+	defer file.Close()
+	// 在任何可能阻塞的调用之前登记，使 detach/stop 取消无空窗。
+	ctx, release, reserved := reserveOHOSTaildropTransfer(sd, id)
+	if reserved != 0 {
+		return ohosTaildropFailErrno(errbuf, errlen, reserved,
+			errors.New("taildrop operation id is already in use"))
+	}
+	defer release()
+	if code, precheckErr := ohosTaildropPrecheck(ctx); precheckErr != nil {
+		return ohosTaildropFailErrno(errbuf, errlen, code, precheckErr)
+	}
+	lc, err := s.s.LocalClient()
+	if err != nil {
+		return ohosTaildropError(errbuf, errlen, err)
+	}
+
+	err = lc.PushFile(ctx, stableID, int64(size), filename, file)
+	if err == nil {
+		return 0
+	}
+	if errors.Is(err, context.Canceled) {
+		return ohosTaildropFailErrno(errbuf, errlen, C.ECANCELED, context.Canceled)
+	}
+	return ohosTaildropError(errbuf, errlen, err)
+}
+
+// TsnetTaildropCancel 取消该 server 上仍在进行的操作。
+// 未知或已结束的 opID 返回 ENOENT，调用方可按幂等处理。
+//
+//export TsnetTaildropCancel
+func TsnetTaildropCancel(sd C.int, opID *C.char, errbuf *C.char, errlen C.size_t) C.int {
+	if opID == nil {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("taildrop operation id is missing"))
+	}
+	id := strings.TrimSpace(C.GoString(opID))
+	if !validTaildropReceiveID(id) {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("invalid taildrop operation id"))
+	}
+	if getServer(sd) == nil {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EBADF, errors.New("taildrop server is not open"))
+	}
+	if !requestOHOSTaildropCancel(sd, id) {
+		return ohosTaildropFailErrno(errbuf, errlen, C.ENOENT, errors.New("taildrop operation is not active"))
+	}
+	return 0
+}
+
+// TsnetTaildropRelease 释放 Native 预留但未执行的操作令牌。
+// 入队失败或提前取消后调用，避免预留永久占位。
+//
+//export TsnetTaildropRelease
+func TsnetTaildropRelease(sd C.int, opID *C.char) C.int {
+	if opID == nil {
+		return C.EINVAL
+	}
+	id := strings.TrimSpace(C.GoString(opID))
+	if !validTaildropReceiveID(id) {
+		return C.EINVAL
+	}
+	releaseOHOSTaildropReservation(sd, id)
+	return 0
+}
+
+// ohosTaildropReceiveRecord 记录一次导出的受控校验信息。
+// SpoolPath 以接收 ID 命名，绝不与可重复的收件箱 basename 冲突。
+type ohosTaildropReceiveRecord struct {
+	StoredName string
+	Name       string
+	Size       int64
+	SHA256     string
+	SpoolPath  string
+}
+
+var ohosTaildropReceives = struct {
+	sync.Mutex
+	byKey map[string]ohosTaildropReceiveRecord
+}{byKey: make(map[string]ohosTaildropReceiveRecord)}
+
+func ohosTaildropReceiveKey(sd C.int, receiveID string) string {
+	return ohosTaildropTransferKey(sd, receiveID)
+}
+
+// ohosTaildropSpoolPath 返回该接收 ID 的唯一 spool 路径。
+func ohosTaildropSpoolPath(stateDir, receiveID string) string {
+	if stateDir == "" {
+		return ""
+	}
+	return filepath.Join(stateDir, ohosTaildropSpoolDir, receiveID+".bin")
+}
+
+// ohosTaildropCopyWithDigest 边复制边计算摘要，并在分片间响应取消。
+func ohosTaildropCopyWithDigest(ctx context.Context, dst io.Writer, src io.Reader) (int64, string, error) {
+	digest := sha256.New()
+	buffer := make([]byte, 64*1024)
+	var written int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return written, "", err
+		}
+		read, readErr := src.Read(buffer)
+		if read > 0 {
+			if _, writeErr := dst.Write(buffer[:read]); writeErr != nil {
+				return written, "", writeErr
+			}
+			digest.Write(buffer[:read])
+			written += int64(read)
+		}
+		if readErr == io.EOF {
+			return written, hex.EncodeToString(digest.Sum(nil)), nil
+		}
+		if readErr != nil {
+			return written, "", readErr
+		}
+	}
+}
+
+// TsnetTaildropReceive 把收件箱文件导出到调用者 fd，并写一份以接收 ID 命名的
+// 受控 spool 副本用于 ack 校验；原件保留到 TsnetTaildropAck。
+// name 必须是收件箱内部 basename（WaitingFile.Name），不是展示名。
+// 取消（主动或超时）通过 errors.Is(err, context.Canceled) 区分。
+//
+//export TsnetTaildropReceive
+func TsnetTaildropReceive(sd C.int, receiveID *C.char, name *C.char, fd C.int,
+	errbuf *C.char, errlen C.size_t) C.int {
+	s := getServer(sd)
+	if s == nil {
+		return ohosTaildropClosed(sd, receiveID, errbuf, errlen)
+	}
+	if receiveID == nil || name == nil {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("taildrop receive arguments are incomplete"))
+	}
+	wanted := strings.TrimSpace(C.GoString(receiveID))
+	if !validTaildropReceiveID(wanted) {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("invalid taildrop receive id"))
+	}
+	filename := C.GoString(name)
+	if !validTaildropStoredName(filename) {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("invalid taildrop inbox basename"))
+	}
+	dup, err := C.dup(fd)
+	if dup < 0 {
+		return ohosTaildropError(errbuf, errlen, err)
+	}
+	file := os.NewFile(uintptr(dup), "taildrop-receive")
+	defer file.Close()
+	// 先登记再预检，保证 detach/stop 的取消不会落空。
+	ctx, release, reserved := reserveOHOSTaildropTransfer(sd, wanted)
+	if reserved != 0 {
+		return ohosTaildropFailErrno(errbuf, errlen, reserved,
+			errors.New("taildrop receive id is already in use"))
+	}
+	defer release()
+	if code, precheckErr := ohosTaildropPrecheck(ctx); precheckErr != nil {
+		return ohosTaildropFailErrno(errbuf, errlen, code, precheckErr)
+	}
+	lc, err := s.s.LocalClient()
+	if err != nil {
+		return ohosTaildropError(errbuf, errlen, err)
+	}
+	// 收件导出有上限，避免挂起到进程退出；超时与主动取消仍可区分。
+	transferCtx, transferCancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer transferCancel()
+
+	present, matched, err := ohosTaildropFindInboxEntry(sd, transferCtx, lc, wanted, filename)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return ohosTaildropFailErrno(errbuf, errlen, C.ECANCELED, context.Canceled)
+		}
+		return ohosTaildropError(errbuf, errlen, err)
+	}
+	if !present {
+		return ohosTaildropFailErrno(errbuf, errlen, C.ENOENT,
+			errors.New("taildrop inbox entry no longer matches"))
+	}
+
+	spoolPath := ohosTaildropSpoolPath(ohosTaildropStateDir(sd), wanted)
+	if spoolPath == "" {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL,
+			errors.New("taildrop state directory is not configured"))
+	}
+	var spool *os.File
+	spoolSucceeded := false
+	if err := os.MkdirAll(filepath.Dir(spoolPath), 0o700); err != nil {
+		return ohosTaildropError(errbuf, errlen, fmt.Errorf("taildrop spool: %w", err))
+	}
+	// 重试同一 receiveID 时允许覆盖旧副本；并发重复已由 reserve 拒绝。
+	spool, err = os.OpenFile(spoolPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return ohosTaildropError(errbuf, errlen, fmt.Errorf("taildrop spool: %w", err))
+	}
+	// 只有成功导出才保留 spool 副本供 ack 校验；失败路径立即清理。
+	defer func() {
+		spool.Close()
+		if !spoolSucceeded {
+			os.Remove(spoolPath)
+		}
+	}()
+
+	// name 可传展示名或内部 basename；定位后一律用内部 basename 做 I/O。
+	source, length, err := lc.GetWaitingFile(transferCtx, matched.StoredName)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return ohosTaildropFailErrno(errbuf, errlen, C.ECANCELED, context.Canceled)
+		}
+		return ohosTaildropError(errbuf, errlen, err)
+	}
+	dst := io.Writer(file)
+	if spool != nil {
+		dst = io.MultiWriter(file, spool)
+	}
+	written, sum, copyErr := ohosTaildropCopyWithDigest(transferCtx, dst, source)
+	source.Close()
+	if copyErr != nil {
+		if errors.Is(copyErr, context.Canceled) {
+			return ohosTaildropFailErrno(errbuf, errlen, C.ECANCELED, context.Canceled)
+		}
+		if errors.Is(copyErr, context.DeadlineExceeded) {
+			return ohosTaildropError(errbuf, errlen, copyErr)
+		}
+		return ohosTaildropError(errbuf, errlen, copyErr)
+	}
+	if length >= 0 && written != length {
+		return ohosTaildropError(errbuf, errlen, io.ErrUnexpectedEOF)
+	}
+	if spool != nil {
+		if err := spool.Sync(); err != nil {
+			return ohosTaildropError(errbuf, errlen, fmt.Errorf("taildrop spool: %w", err))
+		}
+	}
+	ohosTaildropReceives.Lock()
+	ohosTaildropReceives.byKey[ohosTaildropReceiveKey(sd, wanted)] = ohosTaildropReceiveRecord{
+		StoredName: matched.StoredName, Name: matched.Name,
+		Size: written, SHA256: sum, SpoolPath: spoolPath,
+	}
+	ohosTaildropReceives.Unlock()
+	spoolSucceeded = true
+	return 0
+}
+
+// ohosTaildropLocalAPI 只声明本文件用到的 LocalAPI 方法，避免依赖具体客户端类型。
+type ohosTaildropLocalAPI interface {
+	WaitingFiles(context.Context) ([]apitype.WaitingFile, error)
+}
+
+// ohosTaildropReadInboxEntries 在调用方 context 内读取收件箱并压缩为中性条目。
+// 使用传入 ctx 而不是新开 Background，使 detach/stop 的取消能真正中断等待。
+func ohosTaildropReadInboxEntries(ctx context.Context, lc ohosTaildropLocalAPI) ([]ohosTaildropInboxEntry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	files, err := lc.WaitingFiles(readCtx)
+	if err != nil {
+		return nil, err
+	}
+	return ohosTaildropInboxEntries(files), nil
+}
+
+// ohosTaildropInboxEntries 把上游收件列表压缩为中性条目，不暴露路径。
+func ohosTaildropInboxEntries(files []apitype.WaitingFile) []ohosTaildropInboxEntry {
+	entries := make([]ohosTaildropInboxEntry, 0, len(files))
+	for _, file := range files {
+		entries = append(entries, ohosTaildropInboxEntry{Name: file.Name, Size: file.Size})
+	}
+	return entries
+}
+
+// ohosTaildropInboxEntry 是列表与校验共用的中性收件条目。
+type ohosTaildropInboxEntry struct {
+	Name string
+	Size int64
+}
+
+// ohosTaildropFindInboxEntry 按稳定 ID 与内部 basename 定位当前收件条目。
+func ohosTaildropFindInboxEntry(sd C.int, ctx context.Context, lc ohosTaildropLocalAPI, wanted, storedName string) (bool, ohosTaildropInboxFile, error) {
+	entries, err := ohosTaildropReadInboxEntries(ctx, lc)
+	if err != nil {
+		return false, ohosTaildropInboxFile{}, err
+	}
+	file, ok := ohosTaildropFindInboxFile(sd, ohosTaildropStateDir(sd), entries, wanted, storedName)
+	return ok, file, nil
+}
+
+// TsnetTaildropAck 在导出已持久化后删除收件箱原件。
+//
+// 只信任该 receiveID 对应的 spool 副本与该次导出的内部 basename：
+// 1) spool 副本必须存在（表示确实导出过）；
+// 2) 收件箱仍存在同一内部 basename 且大小匹配；
+// 3) 该条目内容摘要与 spool 一致才删除。
+// name 必须是内部 basename；展示名不参与删除决策，因此同名重发不会被误删。
+// 进程重启后 spool 仍在，校验照常成立。
+// opID 仅用于 sd+opID 独占登记与 detach/stop 取消覆盖，不影响校验语义。
+//
+//export TsnetTaildropAck
+func TsnetTaildropAck(sd C.int, receiveID *C.char, name *C.char, opID *C.char,
+	errbuf *C.char, errlen C.size_t) C.int {
+	s := getServer(sd)
+	if s == nil {
+		return ohosTaildropClosed(sd, opID, errbuf, errlen)
+	}
+	if receiveID == nil || name == nil || opID == nil {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("taildrop ack arguments are incomplete"))
+	}
+	wanted := strings.TrimSpace(C.GoString(receiveID))
+	storedName := C.GoString(name)
+	ackID := strings.TrimSpace(C.GoString(opID))
+	if !validTaildropReceiveID(wanted) || !validTaildropStoredName(storedName) {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("invalid taildrop ack arguments"))
+	}
+	if !validTaildropReceiveID(ackID) {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL, errors.New("invalid taildrop ack operation id"))
+	}
+	ackCtx, release, reserved := reserveOHOSTaildropTransfer(sd, ackID)
+	if reserved != 0 {
+		return ohosTaildropFailErrno(errbuf, errlen, reserved,
+			errors.New("taildrop ack operation id is already in use"))
+	}
+	defer release()
+	if code, precheckErr := ohosTaildropPrecheck(ackCtx); precheckErr != nil {
+		return ohosTaildropFailErrno(errbuf, errlen, code, precheckErr)
+	}
+	stateDir := ohosTaildropStateDir(sd)
+	spoolPath := ohosTaildropSpoolPath(stateDir, wanted)
+	if spoolPath == "" {
+		return ohosTaildropFailErrno(errbuf, errlen, C.ENOENT,
+			errors.New("taildrop receive state directory is not configured"))
+	}
+	spoolFile, err := os.Open(spoolPath)
+	if err != nil {
+		return ohosTaildropFailErrno(errbuf, errlen, C.ENOENT,
+			errors.New("taildrop exported copy is missing"))
+	}
+	expectedSize, expected, digestErr := ohosTaildropCopyWithDigest(ackCtx, io.Discard, spoolFile)
+	spoolFile.Close()
+	if errors.Is(digestErr, context.Canceled) {
+		return ohosTaildropFailErrno(errbuf, errlen, C.ECANCELED, digestErr)
+	}
+	if digestErr != nil {
+		return ohosTaildropError(errbuf, errlen, digestErr)
+	}
+
+	ohosTaildropReceives.Lock()
+	record, recorded := ohosTaildropReceives.byKey[ohosTaildropReceiveKey(sd, wanted)]
+	ohosTaildropReceives.Unlock()
+	if recorded && (record.StoredName != storedName || record.Size != expectedSize || record.SHA256 != expected) {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EINVAL,
+			errors.New("taildrop receive record does not match exported copy"))
+	}
+
+	lc, err := s.s.LocalClient()
+	if err != nil {
+		return ohosTaildropError(errbuf, errlen, err)
+	}
+	present, matched, err := ohosTaildropFindInboxEntry(sd, ackCtx, lc, wanted, storedName)
+	if err != nil {
+		return ohosTaildropError(errbuf, errlen, err)
+	}
+	if !present || matched.StoredName != storedName || matched.Size != expectedSize {
+		return ohosTaildropFailErrno(errbuf, errlen, C.ENOENT,
+			errors.New("taildrop inbox no longer has the exported file"))
+	}
+	// 内容摘要必须与 spool 一致；内部 basename 若被新的同名条目复用则保留。
+	verifyCtx, verifyCancel := context.WithTimeout(ackCtx, 30*time.Minute)
+	defer verifyCancel()
+	source, length, err := lc.GetWaitingFile(verifyCtx, storedName)
+	if err != nil {
+		return ohosTaildropError(errbuf, errlen, err)
+	}
+	current := sha256.New()
+	written, copyErr := io.Copy(current, source)
+	source.Close()
+	if copyErr != nil {
+		return ohosTaildropError(errbuf, errlen, copyErr)
+	}
+	if (length >= 0 && written != length) || written != expectedSize ||
+		hex.EncodeToString(current.Sum(nil)) != expected {
+		return ohosTaildropFailErrno(errbuf, errlen, C.EEXIST,
+			errors.New("taildrop inbox entry changed since export"))
+	}
+	if err := lc.DeleteWaitingFile(verifyCtx, storedName); err != nil {
+		return ohosTaildropError(errbuf, errlen, err)
+	}
+	ohosTaildropMarkAcked(stateDir, wanted)
+	ohosTaildropForgetInboxEntry(sd, storedName, expectedSize)
+	_ = os.Remove(spoolPath)
+	ohosTaildropReceives.Lock()
+	delete(ohosTaildropReceives.byKey, ohosTaildropReceiveKey(sd, wanted))
+	ohosTaildropReceives.Unlock()
+	return 0
 }
 
 // vpnCoreBuildID 由锁定构建器注入，用于拒绝混用旧核心的设备证据。

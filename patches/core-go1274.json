@@ -617,10 +617,34 @@
         "wgengine/userspace.go": {
           "after": "a08a8f03f70b5ff201195242fc12baf8d2b52c3a4aee011df390b8b7976e49ac",
           "before": "dbd7a0fe3e0408568df474676185ff29426f681c9da318ed4d17f89f4f46a285"
+        },
+        "feature/taildrop/ext.go": {
+          "before": "b57288b83941ab17c8e340bc6438729aff0ac5deb61e958d61500d6dd2561636",
+          "after": "57fc628f513d0f4b1de6de3f48fd21add2503fca26f3b8b648642b7497b5aa18"
+        },
+        "feature/taildrop/peerapi.go": {
+          "before": "cc700aa938a5171a2dd3724ba03b4506bdfa4969df71a3c6d451bf4ee15908fb",
+          "after": "f244f0cdab65681649ffd3429b694df8a5ba7c798708ac086b6c218c4e3974e8"
+        },
+        "feature/taildrop/send.go": {
+          "before": "39e61582fa00d70f9ca893ebac988f38ce7ee9c4e6b931639e2f84a58ddbc655",
+          "after": "a64db42f9dcdfaa7f25252a59488b8d3ffa9a88a371021e635f2c874218d2103"
+        },
+        "feature/taildrop/taildrop.go": {
+          "before": "b1629d309e21e13a61fa7ba67d9cfec62a878b89abb6b63e37eacf6517688c4c",
+          "after": "ce71f2acd6cf9021e428540b2f42f2ac6d7d62397e4672a9a0a586087d755248"
+        },
+        "feature/taildrop/ohos_origin.go": {
+          "before": null,
+          "after": "821a3fc84118aa62b3a056394aaaac1d7a60222da11a847d864b19d92ada416e"
+        },
+        "feature/taildrop/ohos_origin_platform.go": {
+          "before": null,
+          "after": "98fba82a863f9b1d7b7519d6dad38f2e327291f70dc691b5bd9d9804d3f86da6"
         }
       },
       "patch": "tailscale-v1.106.4-ohos-platform.patch",
-      "patch_sha256": "aea2560473af29da731d9e4a4275910afe07bcc3d75d885012950c34b5cb7c44"
+      "patch_sha256": "0e2f15cb5b2d47b21a9fc76205bcd554acb17c739865e489097432eb5316075a"
     },
     "wireguard": {
       "files": {

@@ -755,3 +755,182 @@
  
  	// TODO: there's probably a better place for this
  	sockstats.SetNetMon(e.netMon)
+--- a/feature/taildrop/ext.go
++++ b/feature/taildrop/ext.go
+@@ -192,6 +192,7 @@
+ 		DirectFileMode: isDirectFileMode,
+ 		fileOps:        fops,
+ 		SendFileNotify: e.sendFileNotify,
++		ohosStateDir:   e.sb.TailscaleVarRoot(),
+ 	}.New())
+ }
+ 
+--- a/feature/taildrop/peerapi.go
++++ b/feature/taildrop/peerapi.go
+@@ -134,7 +134,13 @@
+ 			}
+ 			offset = ranges[0].Start
+ 		}
+-		n, err := taildropMgr.PutFile(clientID(fmt.Sprint(id)), baseName, r.Body, offset, r.ContentLength)
++		peer := h.Peer()
++		sender := peer.ComputedName()
++		if info := peer.Hostinfo(); info.Valid() && info.Hostname() != "" {
++			sender = info.Hostname()
++		}
++		n, err := taildropMgr.putFileFromPeer(clientID(fmt.Sprint(id)), sender,
++			baseName, r.Body, offset, r.ContentLength)
+ 		switch err {
+ 		case nil:
+ 			d := ext.Clock().Since(t0).Round(time.Second / 10)
+--- a/feature/taildrop/send.go
++++ b/feature/taildrop/send.go
+@@ -71,6 +71,11 @@
+ // a partial file. While resuming, PutFile may be called again with a non-zero
+ // offset to specify where to resume receiving data at.
+ func (m *manager) PutFile(id clientID, baseName string, r io.Reader, offset, length int64) (fileLength int64, err error) {
++	return m.putFileFromPeer(id, "", baseName, r, offset, length)
++}
++
++// putFileFromPeer 接收 PeerAPI 提供的发送方原始主机名。
++func (m *manager) putFileFromPeer(id clientID, sender, baseName string, r io.Reader, offset, length int64) (fileLength int64, err error) {
+ 
+ 	switch {
+ 	case m == nil || m.opts.fileOps == nil:
+@@ -153,7 +158,7 @@
+ 	inFile.mu.Unlock()
+ 
+ 	// 6) Finalize (rename/move) the partial into place via FileOps.Rename
+-	finalPath, err := m.opts.fileOps.Rename(partialPath, baseName)
++	finalPath, err := m.finalizeOHOSFile(partialPath, baseName, id, sender, fileLength)
+ 	if err != nil {
+ 		return 0, m.redactAndLogError("Rename", err)
+ 	}
+--- a/feature/taildrop/taildrop.go
++++ b/feature/taildrop/taildrop.go
+@@ -87,6 +87,9 @@
+ 	// to the function when reception completes.
+ 	// It is not called if nil.
+ 	SendFileNotify func()
++
++	// OpenHarmony 保存完成文件及已认证来源，用于宿主收件箱。
++	ohosStateDir string
+ }
+ 
+ // manager manages the state for receiving and managing taildropped files.
+--- /dev/null
++++ b/feature/taildrop/ohos_origin.go
+@@ -0,0 +1,101 @@
++// Copyright (c) 2026 DreamistW <yume.w@outlook.com>
++// SPDX-License-Identifier: BSD-3-Clause
++
++package taildrop
++
++import (
++	"crypto/rand"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"sync"
++)
++
++type ohosReceipt struct {
++	ReceiveID   string `json:"receiveId"`
++	StoredName  string `json:"storedName"`
++	DisplayName string `json:"displayName"`
++	StableID    string `json:"stableId"`
++	Sender      string `json:"sender"`
++	ReceivedAt  int64  `json:"receivedAt"`
++	Size        int64  `json:"size"`
++	Root        string `json:"root,omitempty"`
++}
++
++type ohosReceipts struct {
++	Version int           `json:"version"`
++	Files   []ohosReceipt `json:"files"`
++}
++
++// 各账号有独立目录；进程内串行提交，先保存身份，再发布完整文件。
++var ohosReceiptMu sync.Mutex
++
++// 由 OpenHarmony 编译目标启用；该工具链的 runtime.GOOS 对外返回 linux。
++var ohosReceiptStorage bool
++
++func (m *manager) finalizeOHOSFile(partial, display string, senderID clientID, sender string, size int64) (string, error) {
++	if !ohosReceiptStorage || m.opts.ohosStateDir == "" || m.opts.DirectFileMode {
++		return m.opts.fileOps.Rename(partial, display)
++	}
++	var randomID [16]byte
++	if _, err := rand.Read(randomID[:]); err != nil {
++		return "", err
++	}
++	id := hex.EncodeToString(randomID[:])
++	stored := "ohos-" + id
++	root := filepath.Dir(partial)
++	ledger := filepath.Join(m.opts.ohosStateDir, "taildrop-origin.json")
++
++	ohosReceiptMu.Lock()
++	defer ohosReceiptMu.Unlock()
++
++	doc := ohosReceipts{Version: 1}
++	switch raw, err := os.ReadFile(ledger); {
++	case err == nil:
++		if err := json.Unmarshal(raw, &doc); err != nil || doc.Version != 1 {
++			return "", errors.New("invalid OpenHarmony Taildrop receipt ledger")
++		}
++	case !errors.Is(err, os.ErrNotExist):
++		return "", fmt.Errorf("read Taildrop receipt ledger: %w", err)
++	}
++	// 完成回执迟于删件时保留记录，下次接收仅清理本目录内已不存在的文件身份。
++	kept := doc.Files[:0]
++	for _, entry := range doc.Files {
++		if entry.Root == root {
++			if _, err := m.opts.fileOps.Stat(entry.StoredName); errors.Is(err, os.ErrNotExist) {
++				continue
++			}
++		}
++		kept = append(kept, entry)
++	}
++	doc.Files = append(kept, ohosReceipt{ReceiveID: id, StoredName: stored, DisplayName: display,
++		StableID: string(senderID), Sender: sender, Size: size, ReceivedAt: m.opts.Clock.Now().UnixMilli(), Root: root})
++	if err := writeOHOSReceipts(ledger, doc); err != nil {
++		return "", err
++	}
++	return m.opts.fileOps.Rename(partial, stored)
++}
++
++// 同目录原子替换，列表线程只读取完整快照；rename 前崩溃不会发布无来源的文件。
++func writeOHOSReceipts(path string, records ohosReceipts) error {
++	file, err := os.CreateTemp(filepath.Dir(path), ".taildrop-origin-*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(file.Name())
++	if err := json.NewEncoder(file).Encode(records); err != nil {
++		file.Close()
++		return err
++	}
++	if err := file.Sync(); err != nil {
++		file.Close()
++		return err
++	}
++	if err := file.Close(); err != nil {
++		return err
++	}
++	return os.Rename(file.Name(), path)
++}
+--- /dev/null
++++ b/feature/taildrop/ohos_origin_platform.go
+@@ -0,0 +1,10 @@
++// Copyright (c) 2026 DreamistW <yume.w@outlook.com>
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build openharmony
++
++package taildrop
++
++func init() {
++	ohosReceiptStorage = true
++}
