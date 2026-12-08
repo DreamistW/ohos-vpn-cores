@@ -1714,6 +1714,8 @@ func TsnetTailnetMuxAttach(sd C.int, profile *C.char) C.int {
 		return C.EIO
 	}
 	server.s.TunFD = 0
+	// 逐账号核心也须接收已批准的路由；产品的开关在系统 TUN 和 mux 两层控制转发。
+	server.s.AcceptRoutes = true
 	return 0
 }
 
