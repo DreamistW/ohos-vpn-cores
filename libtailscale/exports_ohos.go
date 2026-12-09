@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -2365,6 +2366,118 @@ func TsnetPing(sd C.int, value *C.char, buf *C.char, buflen C.size_t) C.int {
 	}
 	s.recErr(nil)
 	return copyCString(buf, buflen, string(encoded))
+}
+
+// ohosPingPathTimeout 限定单次 Disco 探测时长。宿主按轮串行探测，断开重开时
+// 会放弃尚未取走的结果，因此单轮不宜长时间占用进程间单槽通道。
+const ohosPingPathTimeout = 3 * time.Second
+
+// TsnetPingPath 执行一次 Disco 探测并返回归一化的路径摘要。
+//
+// 与 TsnetPing 的 TSMP 探测不同：上游 TSMP 结果只填充延迟，不填 Endpoint、
+// PeerRelay 与 DERPRegionCode，无法据此判断直连或中转。这里独立走 Disco 并
+// 只输出宿主展示所需字段，旧 TSMP ABI 与其诊断语义保持不变。
+//
+// 返回值字段：via=direct|derp|peer-relay|unknown，latencyMs，relayCode
+// （DERP 地区码大写；节点中继返回能够唯一识别的设备名称）。失败写入 errbuf。
+//
+//export TsnetPingPath
+func TsnetPingPath(sd C.int, value *C.char, buf *C.char, buflen C.size_t,
+	errbuf *C.char, errlen C.size_t) C.int {
+	// 每次调用独享错误缓冲，避免更新共享的会话级 lastError。
+	if errbuf != nil && errlen > 0 {
+		copyCString(errbuf, errlen, "")
+	}
+	fail := func(code C.int, err error) C.int {
+		return ohosTaildropFailErrno(errbuf, errlen, code, err)
+	}
+	s := getServer(sd)
+	if s == nil {
+		return fail(C.EBADF, errors.New("tailnet session is not running"))
+	}
+	if value == nil || buf == nil || buflen == 0 {
+		return fail(C.EINVAL, errors.New("ping address or result buffer is missing"))
+	}
+	ip, err := netip.ParseAddr(strings.TrimSpace(C.GoString(value)))
+	if err != nil {
+		return fail(C.EINVAL, err)
+	}
+	lc, err := s.s.LocalClient()
+	if err != nil {
+		return fail(C.EIO, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ohosPingPathTimeout)
+	defer cancel()
+	result, err := lc.Ping(ctx, ip.Unmap(), tailcfg.PingDisco)
+	if err != nil {
+		return fail(C.EIO, err)
+	}
+	if result == nil {
+		return fail(C.EIO, errors.New("disco ping returned no result"))
+	}
+	if result.Err != "" {
+		return fail(C.EIO, errors.New(result.Err))
+	}
+	// 仅返回延迟和路径类别，不把对端 UDP 地址透出给产品层。
+	via := "unknown"
+	relayCode := ""
+	switch {
+	case result.Endpoint != "":
+		via = "direct"
+	case result.PeerRelay != "":
+		via = "peer-relay"
+		// 名称匹配使用独立短超时，避免探测已接近 3s 时状态查询必然失败。
+		statusCtx, statusCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		status, statusErr := lc.Status(statusCtx)
+		statusCancel()
+		if statusErr == nil && status != nil {
+			relayCode = ohosPeerRelayName(status, result.PeerRelay)
+		}
+	case result.DERPRegionID != 0 || result.DERPRegionCode != "":
+		via = "derp"
+		relayCode = strings.ToUpper(strings.TrimSpace(result.DERPRegionCode))
+		if relayCode == "" {
+			relayCode = fmt.Sprint(result.DERPRegionID)
+		}
+	}
+	out, err := json.Marshal(struct {
+		Via       string `json:"via"`
+		LatencyMs int64  `json:"latencyMs"`
+		RelayCode string `json:"relayCode"`
+	}{Via: via, LatencyMs: int64(result.LatencySeconds*1000 + 0.5), RelayCode: relayCode})
+	if err != nil {
+		return fail(C.EIO, err)
+	}
+	if code := copyCString(buf, buflen, string(out)); code != 0 {
+		return fail(code, errors.New("ping summary is too large"))
+	}
+	return 0
+}
+
+// Disco 只返回 Peer Relay 的 UDP 端点；用同一 tailnet 的状态尽力匹配设备名称。
+// 端点未知或存在歧义时不猜测，也不向界面暴露原始公网地址。
+func ohosPeerRelayName(status *ipnstate.Status, relay string) string {
+	endpoint, _, _ := strings.Cut(relay, ":vni:")
+	if endpoint == "" {
+		return ""
+	}
+	var match *ipnstate.PeerStatus
+	for _, peer := range status.Peer {
+		if peer == nil || (peer.CurAddr != endpoint && !slices.Contains(peer.Addrs, endpoint)) {
+			continue
+		}
+		if match != nil {
+			return ""
+		}
+		match = peer
+	}
+	if match == nil {
+		return ""
+	}
+	if name, _, _ := strings.Cut(match.DNSName, "."); name != "" {
+		return name
+	}
+	return match.HostName
 }
 
 // TsnetEnableMemoryLogs installs a bounded in-memory logger. HarmonyOS does
