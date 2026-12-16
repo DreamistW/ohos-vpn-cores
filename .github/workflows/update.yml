@@ -1,44 +1,131 @@
-name: Check go-ohos-port releases
+name: Check Go, Tailscale and WireGuard updates
 on:
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      component:
+        description: Dependency to check
+        type: choice
+        options: [all, go-ohos-port, tailscale, wireguard]
+        default: all
 permissions:
-  contents: write
-  pull-requests: write
-  actions: write
-concurrency: update-go-ohos-port
+  contents: read
+concurrency: vpn-core-dependency-updates
 jobs:
-  update:
+  reconcile:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      rebuild: ${{ steps.check.outputs.rebuild }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/publish.py check
+  build:
+    needs: reconcile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    outputs:
+      ready: ${{ steps.prepare.outputs.ready }}
+    env:
+      REBUILD: ${{ needs.reconcile.outputs.rebuild }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: prepare
+        env:
+          REQUESTED: ${{ inputs.component || 'all' }}
+          OHOS_GO_ROOT: ${{ runner.temp }}/toolchain/target
+        run: |
+          if [[ -n $REBUILD ]]; then
+            git switch --detach "$REBUILD"
+          else
+            if [[ $REQUESTED == all || $REQUESTED == go-ohos-port ]]; then
+              python3 scripts/update-toolchain.py --bump
+            fi
+            if [[ $REQUESTED != go-ohos-port ]]; then
+              python3 scripts/prepare-ohos-go-toolchain.py --work-root "$RUNNER_TEMP/toolchain"
+              for protocol in tailscale wireguard; do
+                if [[ $REQUESTED == all || $REQUESTED == "$protocol" ]]; then
+                  # Each generator bumps VERSION; always start from the same base.
+                  git restore --source=HEAD -- VERSION
+                  python3 scripts/update-protocols.py --protocol "$protocol"
+                fi
+              done
+            fi
+            if git diff --quiet -- libtailscale/upstream.lock; then exit 0; fi
+            base=$(git show HEAD:VERSION)
+            echo "${base%.*}.$(( ${base##*.} + 1 ))" > VERSION
+            python3 scripts/audit-public.py
+            python3 scripts/test-core-profile.py
+            python3 scripts/test-update-protocols.py
+            python3 scripts/test-assemble-core.py
+            python3 scripts/test-release.py
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -A VERSION libtailscale/upstream.lock patches/core-go1274.json 'patches/*.patch' go/go.mod
+            git diff --cached --check
+            git commit -m "Update VPN dependencies for $(cat VERSION)"
+            test -z "$(git status --porcelain)"
+            git branch verified-update HEAD
+            git bundle create "$RUNNER_TEMP/candidate.bundle" HEAD^..refs/heads/verified-update
+          fi
+          echo ready=yes >> "$GITHUB_OUTPUT"
+      - name: Cross-compile and validate API 26 package
+        if: steps.prepare.outputs.ready == 'yes'
+        env:
+          OHOS_SDK_NATIVE: ${{ runner.temp }}/sdk/native
+          OHOS_GO_ROOT: ${{ runner.temp }}/toolchain/target
+        run: |
+          bash scripts/fetch-native-sdk.sh "$RUNNER_TEMP/sdk" &
+          sdk=$!
+          python3 scripts/prepare-ohos-go-toolchain.py --work-root "$RUNNER_TEMP/toolchain"
+          python3 scripts/prepare-libtailscale-source.py --work-root "$RUNNER_TEMP/upstream"
+          wait "$sdk"
+          bash scripts/build-core-ohos.sh "$RUNNER_TEMP/upstream/source"
+          python3 scripts/package-core.py
+          git diff --exit-code HEAD
+          if [[ -z $REBUILD ]]; then cp "$RUNNER_TEMP/candidate.bundle" dist/; fi
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: steps.prepare.outputs.ready == 'yes'
+        with:
+          name: verified-update-${{ github.run_attempt }}
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            dist/candidate.bundle
+            dist/ohos-vpn-cores-arm64-v8a.tar.gz
+            dist/core-manifest.json
+            dist/SHA256SUMS.txt
+  publish:
+    needs: [reconcile, build]
+    if: needs.build.outputs.ready == 'yes'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: verified-update-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/incoming
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 scripts/update-toolchain.py --bump
-          git diff --quiet && exit 0
-          python3 scripts/audit-public.py
-          python3 scripts/test-core-profile.py
-          tag=$(sed -n 's/^go_toolchain_release=//p' libtailscale/upstream.lock)
-          branch="automation/go-ohos-port-$tag"
-          git switch -c "$branch"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add VERSION libtailscale/upstream.lock patches/core-go1274.json go/go.mod
-          git commit -m "Update go-ohos-port to $tag"
-          if git ls-remote --exit-code --heads origin "$branch"; then
-            git fetch --no-tags origin "refs/heads/$branch"
-            if [[ $(git rev-parse 'FETCH_HEAD^{tree}') != $(git rev-parse 'HEAD^{tree}') ]]; then
-              echo 'Existing upgrade branch differs from the generated tree' >&2
-              exit 1
-            fi
-            test -z "$(gh pr list --head "$branch" --json number --jq '.[].number')" || exit 0
-          else
-            git push origin HEAD
-          fi
-          # GITHUB_TOKEN pushes do not trigger push workflows.
-          gh workflow run source.yml --ref "$branch"
-          gh pr create --head "$branch" --base main --title "Update go-ohos-port to $tag" \
-            --body 'Check the API 26 build and link job on this branch before merging. Merge publishes the bumped VERSION.'
+          REBUILD: ${{ needs.reconcile.outputs.rebuild }}
+        run: python3 -I .github/publish.py publish

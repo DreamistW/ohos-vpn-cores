@@ -24,8 +24,24 @@ python3 scripts/package-core.py
 
 - 首次锁定运行 `python3 scripts/update-toolchain.py --tag v0.2.0`，核对 GitHub Release 资产摘要与 `toolchain-manifest.json`。后续 `python3 scripts/update-toolchain.py --bump` 检查最新稳定版，并在升级时递增 `VERSION` 的补丁号。锁中 `go_version` 不带 `go`，profile 和核心 manifest 使用 `go` 前缀。依赖补丁中的 `go` 指令是模块最低版本。
 - 完整保留工具链工作目录。`python3 scripts/prepare-ohos-go-toolchain.py --work-root "$TOOLCHAIN_WORK" --verify-only` 只校验。安装树、归档或身份不匹配时使用新目录；不会从本地文件重建信任记录。
-- GitHub Actions 每日 03:17 UTC 检查上游，创建升级分支、显式触发该分支构建并打开 PR。仓库需允许 Actions 创建 PR。合并前检查 `Build VPN cores`，合并到 `main` 后 `VERSION` 变化触发重新构建、打标签及发布。首次发布推送与 `VERSION` 一致的 `v0.1.0` 标签。
+- 手动发布可推送与 `VERSION` 一致的新标签。每日自动升级由下面的工作流直接完成构建、打标签及发布。
 - 下载 `ohos-vpn-cores-arm64-v8a.tar.gz`，先用同版 `SHA256SUMS.txt` 执行 `sha256sum -c SHA256SUMS.txt`。归档根含库、头文件、构建 ID、摘要、原始 profile、锁、`core-manifest.json` 与许可。CI 从实际 ELF 重新收集依赖许可，并用 API 26 Clang 链接同时引用两种协议的 C 消费库。
+
+## 自动升级 Tailscale 与 WireGuard
+
+在 **Actions → Check Go, Tailscale and WireGuard updates → Run workflow** 选择 `tailscale`、`wireguard`、`go-ohos-port` 或 `all`。每日 03:17 UTC 也会检查全部来源。升级只在 `main` 上发起，仓库规则需允许 Actions 写入本仓库 `main`、新标签和 Release。
+
+- Tailscale 跟踪 `tailscale.com` 稳定版本；WireGuard 跟踪实际链接的 `github.com/tailscale/wireguard-go`，使用 Go 解析出的精确版本和模块摘要。两协议共用一份 WireGuard 实现。Tailscale 升级若要求更新的 WireGuard，按 Go 模块解析结果一并更新；不回退已采用的新版本。
+- 每轮先核对 `VERSION` 标签与最近修改版本号的提交，验证 Release 归档、清单和摘要。若发布中断，已有归档可直接补齐缺少的清单或摘要并完成草稿；缺少归档时本轮只从标签重建补发。标签、提交或已上传资产身份冲突时停止，不覆盖资产，也不进入下一次升级。
+- `all` 在 `contents: read` 任务中按 Go → Tailscale → WireGuard 顺序生成一个候选，`VERSION` 补丁号只递增一次。无更新就跳过构建；任一步失败会终止本轮，可单独选择组件重试。候选使用锁定的 OHOS Go 工具链交叉编译并链接 API 26 C 调用方。
+- 独立的 `contents: write` 任务只运行触发提交中的发布代码，不执行候选工具链或程序。它复核单一父提交、变更路径、版本、锁、归档内容、ABI、许可和构建指纹，再原子推送 `main` 快进提交与新标签，直接发布同一份归档，无需 PR。应用按独立锁文件选择何时采用新版本。
+
+本地复现：先按上文准备 `OHOS_GO_ROOT`，在独立干净检出中执行下列任意一条，再使用新工作目录准备协议源码并执行完整构建。`--version` 可指定目标模块版本。
+
+```bash
+python3 scripts/update-protocols.py --protocol tailscale
+python3 scripts/update-protocols.py --protocol wireguard
+```
 
 ## WireGuard C ABI 调用示例
 
