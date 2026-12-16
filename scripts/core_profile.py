@@ -40,7 +40,25 @@ def load_profile():
             profile['profile'] != lock['ohos_go_profile'] or sha256(data) != lock['core_profile_sha256'] or
             profile['go_version'] != 'go' + lock['go_version'] or profile['go_version'] != lock['upstream_go_tag']):
         raise ValueError("unsupported core profile")
+    for key in ('libtailscale_commit', 'libtailscale_source_sha256', 'tailscale_module',
+                'wireguard_module', 'wireguard_version', 'wireguard_sum'):
+        if profile[key] != lock[key]:
+            raise ValueError('profile/lock mismatch: ' + key)
+    for name in ('go.mod', 'go.sum'):
+        if profile['components']['dependencies']['files'][name]['after'] != lock[name.replace('.', '_') + '_sha256']:
+            raise ValueError('profile/lock mismatch: ' + name)
+    if (profile['wireguard_module'] != 'github.com/tailscale/wireguard-go' or
+            not re.fullmatch(r'h1:[A-Za-z0-9+/]{43}=', profile['wireguard_sum'])):
+        raise ValueError('invalid WireGuard module or checksum')
+    for name, version in protocol_modules(profile).items():
+        if (not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?', version) or
+                profile['modules'].get(name) != version):
+            raise ValueError('invalid protocol version: ' + name)
     return profile
+
+
+def protocol_modules(profile):
+    return {'tailscale.com': profile['tailscale_module'], profile['wireguard_module']: profile['wireguard_version']}
 
 
 def toolchain_identity():
@@ -205,12 +223,15 @@ def toolchain_proof(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("apply", "verify", "verify-toolchain", "build-id"))
+    parser.add_argument("action", choices=("apply", "verify", "verify-toolchain", "build-id", "protocols"))
     parser.add_argument("root", type=Path)
     parser.add_argument("--component", choices=("tailscale", "wireguard", "dependencies"))
     args = parser.parse_args()
     root = args.root.resolve(strict=True)
-    if args.action == "build-id":
+    if args.action == 'protocols':
+        profile = load_profile()
+        print(profile['tailscale_module'], profile['wireguard_module'], profile['wireguard_version'], profile['wireguard_sum'])
+    elif args.action == "build-id":
         print(compute_build_id(root))
     elif args.action in ("apply", "verify"):
         if args.component is None:

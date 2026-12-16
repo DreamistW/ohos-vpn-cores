@@ -19,11 +19,12 @@ for name,digest in expected.items():
 PY
 python3 "$PROJECT_ROOT/scripts/core_profile.py" apply "$SOURCE" --component dependencies
 cd "$SOURCE"
-test "$("$GOROOT/bin/go" list -m -f '{{.Version}}' tailscale.com)" = v1.106.4
-test "$("$GOROOT/bin/go" list -m -f '{{.Version}}' github.com/tailscale/wireguard-go)" = v0.0.0-20261204003109-5d2f71d36889
-"$GOROOT/bin/go" mod download tailscale.com github.com/tailscale/wireguard-go
+test "$("$GOROOT/bin/go" list -m -f '{{if not .Replace}}{{.Version}}{{end}}' tailscale.com)" = "$TS_VERSION"
+test "$("$GOROOT/bin/go" list -m -f '{{if not .Replace}}{{.Version}}{{end}}' "$WG_MODULE")" = "$WG_VERSION"
+"$GOROOT/bin/go" mod download tailscale.com "$WG_MODULE"
+test "$("$GOROOT/bin/go" list -m -f '{{.Sum}}' "$WG_MODULE")" = "$WG_SUM"
 TAILSCALE_SOURCE=$("$GOROOT/bin/go" list -m -f '{{.Dir}}' tailscale.com)
-WIREGUARD_SOURCE=$("$GOROOT/bin/go" list -m -f '{{.Dir}}' github.com/tailscale/wireguard-go)
+WIREGUARD_SOURCE=$("$GOROOT/bin/go" list -m -f '{{.Dir}}' "$WG_MODULE")
 python3 "$PROJECT_ROOT/scripts/core_profile.py" apply "$TAILSCALE_SOURCE" --component tailscale
 python3 "$PROJECT_ROOT/scripts/core_profile.py" apply "$WIREGUARD_SOURCE" --component wireguard
 # 同一个 main package 汇合两协议与诊断 ABI，只链接一次 Go runtime。

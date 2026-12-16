@@ -90,6 +90,28 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             update(dict(manifest, goCommit='d'*40), tag, self.digest, True)
 
+    def test_protocol_upgrade(self):
+        identity = core.toolchain_identity()
+        profile, lock = core.load_profile(), core.read_lock()
+        profile.update(tailscale_module='v1.999.1', wireguard_version='v0.0.0-20260101000000-abcdef012345')
+        def save():
+            core.MANIFEST.write_bytes(json.dumps(profile).encode())
+            lock['core_profile_sha256'] = core.sha256(core.MANIFEST.read_bytes())
+            core.LOCK.write_bytes(''.join(f'{k}={v}\n' for k, v in lock.items()).encode())
+        save()
+        with self.assertRaisesRegex(ValueError, 'profile/lock mismatch'):
+            core.load_profile()
+        lock.update(tailscale_module=profile['tailscale_module'], wireguard_version=profile['wireguard_version'])
+        save()
+        with self.assertRaisesRegex(ValueError, 'invalid protocol version'):
+            core.load_profile()
+        profile['modules'].update(core.protocol_modules(profile))
+        save()
+        self.assertEqual(identity, core.toolchain_identity())
+        with patch('sys.argv', ['core_profile.py', 'protocols', str(self.root)]), patch('builtins.print') as emit:
+            core.main()
+            emit.assert_called_once_with(lock['tailscale_module'], lock['wireguard_module'], lock['wireguard_version'], lock['wireguard_sum'])
+
     def test_clean_notice_generation(self):
         output = self.root / 'dist/third_party_licenses'
         output.mkdir(parents=True)
@@ -98,10 +120,20 @@ class ReleaseTest(unittest.TestCase):
         script = self.scripts / 'collect-third-party.py'
         argv = [str(script), '--binary', 'fixture', '--go-binary', 'go', '--module-cache', str(self.work),
                 '--go-source', str(self.target), '--libtailscale-source', str(self.target), '--output', str(output)]
-        with patch('sys.argv', argv), patch('subprocess.check_output', return_value=''):
+        deps = core.protocol_modules(core.load_profile())
+        metadata = ''.join(f'dep\t{k}\t{v}\n' for k, v in deps.items())
+        for name, version in deps.items():
+            directory = self.work / (name + '@' + version)
+            directory.mkdir(parents=True)
+            (directory / 'LICENSE').write_bytes(b'notice')
+        with patch('sys.argv', argv), patch('subprocess.check_output', return_value=''), self.assertRaisesRegex(ValueError, 'missing linked'):
+            runpy.run_path(str(script))['main']()
+        self.assertTrue((output / 'stale').exists())
+        with patch('sys.argv', argv), patch('subprocess.check_output', return_value=metadata):
             runpy.run_path(str(script))['main']()
         self.assertEqual({p.relative_to(output).as_posix() for p in output.rglob('*') if p.is_file()},
-                         {'index.json', 'golang__go/LICENSE', 'tailscale__libtailscale/LICENSE'})
+                         {'index.json', 'golang__go/LICENSE', 'tailscale__libtailscale/LICENSE'} |
+                         {name.replace('/', '__') + '/LICENSE' for name in deps})
 
     def test_package(self):
         dist = self.root / 'dist'

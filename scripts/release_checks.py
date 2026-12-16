@@ -84,7 +84,7 @@ def check_files(files, build_id, profile):
                           profile['wireguard_module']: profile['wireguard_version']}.items():
         require(modules.get(name) == version, 'unexpected module: ' + name)
     for name, version in modules.items():
-        require(profile['modules'].get(name, version) == version, 'dependency mismatch: ' + name)
+        require(profile['modules'].get(name) == version, 'dependency mismatch: ' + name)
     return modules
 
 

@@ -208,10 +208,11 @@ func TsnetWireGuardGenerateKeyPair(privateBuf *C.char, privateBufLen C.size_t,
 
 // vpnCoreBuildID 由构建器注入，与 Tailscale 使用相同来源指纹。
 var vpnCoreBuildID = "unlocked"
+var vpnCoreWireGuardVersion = "unknown"
 
 //export TsnetGetWireGuardIdentity
 func TsnetGetWireGuardIdentity(buf *C.char, buflen C.size_t) C.int {
-	version := "unknown"
+	version := vpnCoreWireGuardVersion
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, dependency := range info.Deps {
 			if dependency.Path == "github.com/tailscale/wireguard-go" {

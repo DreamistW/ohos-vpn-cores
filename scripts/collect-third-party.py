@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import shutil
 import tempfile
+from core_profile import load_profile, protocol_modules
 
 
 def collect(destination, identity, source):
@@ -33,7 +34,7 @@ def main():
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     core = Path(__file__).resolve().parents[1]
-    profile = json.loads((core / 'patches/core-go1274.json').read_bytes())
+    profile = load_profile()
     destination = args.output or core / 'third_party_licenses'
     if destination.is_symlink() or destination.name != 'third_party_licenses':
         raise ValueError('unsafe notice destination')
@@ -48,19 +49,25 @@ def main():
 def generate(args, profile, output):
     modules = []
     metadata = subprocess.check_output([str(args.go_binary), 'version', '-m', str(args.binary)], text=True)
+    required = protocol_modules(profile)
     for line in metadata.splitlines():
         fields = line.split()
+        if fields and fields[0] == '=>':
+            raise ValueError('unexpected module replacement')
         if len(fields) >= 3 and fields[0] == 'dep':
             name, version = fields[1:3]
+            required.pop(name, None)
             expected = profile['modules'].get(name)
-            if expected is not None and expected != version:
+            if expected != version:
                 raise ValueError('unlocked dependency: ' + name)
-            # Go module cache escapes capitals with !; all locked modules currently use lower-case names.
-            escaped = ''.join('!' + value.lower() if value.isupper() else value for value in name)
-            source = args.module_cache / (escaped + '@' + version)
+            # Go escapes upper-case letters in both module paths and versions.
+            escaped = ''.join('!' + value.lower() if value.isupper() else value for value in name + '@' + version)
+            source = args.module_cache / escaped
             identity = name.replace('/', '__')
             modules.append({'module': name, 'version': version,
                             'notices': collect(output, identity, source)})
+    if required:
+        raise ValueError('missing linked protocols: ' + ', '.join(required))
     for name, version, source in (
             ('golang/go', profile['go_version'], args.go_source),
             ('tailscale/libtailscale', profile['libtailscale_commit'], args.libtailscale_source)):

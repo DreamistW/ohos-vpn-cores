@@ -221,7 +221,7 @@
     },
     {
       "module": "github.com/tailscale/wireguard-go",
-      "version": "v0.0.0-20261204003109-5d2f71d36889",
+      "version": "v0.0.0-20261215201447-034eef2a67dc",
       "notices": [
         {
           "file": "github.com__tailscale__wireguard-go/LICENSE",
@@ -401,7 +401,7 @@
     },
     {
       "module": "tailscale.com",
-      "version": "v1.106.4",
+      "version": "v1.106.6",
       "notices": [
         {
           "file": "tailscale.com/LICENSE",
@@ -415,7 +415,7 @@
     },
     {
       "module": "golang/go",
-      "version": "go1.27.4",
+      "version": "go1.27.5",
       "notices": [
         {
           "file": "golang__go/LICENSE",

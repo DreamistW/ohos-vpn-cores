@@ -7,19 +7,13 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from core_profile import load_profile, read_lock, toolchain_identity
+from core_profile import load_profile, toolchain_identity
 
 
 def main():
     core = Path(__file__).resolve().parents[1]
     profile = load_profile()
-    lock = read_lock()
     toolchain_identity()
-    for key in ('libtailscale_commit', 'libtailscale_source_sha256', 'tailscale_module',
-                'wireguard_module', 'wireguard_version', 'wireguard_sum'):
-        assert profile[key] == lock[key], key
-    for name in ('go.mod', 'go.sum'):
-        assert profile['components']['dependencies']['files'][name]['after'] == lock[name.replace('.', '_') + '_sha256']
     for component in profile['components'].values():
         data = (core / 'patches' / component['patch']).read_bytes()
         assert hashlib.sha256(data).hexdigest() == component['patch_sha256']

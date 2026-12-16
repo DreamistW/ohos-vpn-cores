@@ -5,6 +5,11 @@ on:
     tags: ['v*.*.*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: Publish missing release from an existing verified version tag
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -21,10 +26,11 @@ jobs:
       - id: version
         env:
           BEFORE: ${{ github.event.before }}
+          PUBLISH_TAG: ${{ inputs.publish_tag }}
         run: |
           version=$(cat VERSION)
           [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_TYPE == tag ]]; then
+          if [[ $GITHUB_REF_TYPE == tag && ($GITHUB_EVENT_NAME == push || $PUBLISH_TAG == true) ]]; then
             test "$version" = "$GITHUB_REF_NAME"
             echo "release=$version" >> "$GITHUB_OUTPUT"
           elif [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/heads/main ]] &&
@@ -33,6 +39,7 @@ jobs:
             echo "release=$version" >> "$GITHUB_OUTPUT"
           fi
       - run: python3 scripts/audit-public.py
+      - run: python3 scripts/test-update-protocols.py
       - run: python3 scripts/test-core-profile.py && python3 scripts/test-assemble-core.py && python3 scripts/test-release.py
       - run: python3 -m py_compile scripts/*.py examples/harmonyos/install.py
       - run: for file in scripts/*.sh; do bash -n "$file"; done

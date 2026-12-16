@@ -30,5 +30,9 @@ export LD_LIBRARY_PATH="$HOST_OVERLAY${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export CGO_CPPFLAGS="--target=aarch64-linux-ohos --sysroot=$SYSROOT -D__MUSL__"
 export CGO_CFLAGS="$CGO_CPPFLAGS" CGO_CXXFLAGS="$CGO_CPPFLAGS"
 unset GOCACHEPROG GOFLAGS
+export GOWORK=off
+protocols=$(python3 "$PROJECT_ROOT/scripts/core_profile.py" protocols "$PROJECT_ROOT")
+read -r TS_VERSION WG_MODULE WG_VERSION WG_SUM <<< "$protocols"
 CORE_LDFLAGS="-X main.vpnCoreBuildID=$CORE_BUILD_ID"
-CORE_LDFLAGS+=" -X tailscale.com/version.longStamp=1.106.4 -X tailscale.com/version.shortStamp=1.106.4"
+CORE_LDFLAGS+=" -X tailscale.com/version.longStamp=${TS_VERSION#v} -X tailscale.com/version.shortStamp=${TS_VERSION#v}"
+CORE_LDFLAGS+=" -X main.vpnCoreWireGuardVersion=$WG_VERSION"
