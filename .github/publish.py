@@ -184,7 +184,7 @@ def release_text(version, commit, body=''):
     core.toolchain_version(port, go)
     require(lock['upstream_go_tag'] == 'go'+go and re.fullmatch(VERSION, ts) and
             re.fullmatch(r'v0\.0\.0-[0-9]{14}-[0-9a-f]{12}', wg), 'bad release versions')
-    title = f'VPN cores {version} | Tailscale {ts} | WireGuard {wg} | Go {go}'
+    title = version
     summary = (f'- Tailscale (`tailscale.com`): `{ts}`\n'
                f'- WireGuard (`github.com/tailscale/wireguard-go`): `{wg}`\n'
                f'- Go: `{go}` (`go-ohos-port`: `{port}`)')
@@ -194,14 +194,12 @@ def release_text(version, commit, body=''):
 
 
 def backfill():
-    for version in ('v0.1.0', 'v0.1.1'):
-        record = parse(api('releases/tags/' + version))
-        require(record['tag_name'] == version and not record['draft'], 'unexpected historical release')
-        old = record['body'] or ''
-        title, body = release_text(version, f'refs/tags/{version}^{{commit}}', old)
-        if (title, body) != (record['name'], old):
-            api(f"releases/{int(record['id'])}", '-X', 'PATCH', '-f', 'name='+title,
-                '-f', 'body='+body, '-f', 'make_latest=false')
+    # 仅改公开版本标题，保留已有正文、资产和最新版本选择。
+    for record in parse(api('releases?per_page=100')):
+        version = record['tag_name']
+        if not record['draft'] and re.fullmatch(VERSION, version) and record['name'] != version:
+            result = parse(api(f"releases/{int(record['id'])}", '-X', 'PATCH', '-f', 'name='+version))
+            require(result['name'] == version and result['body'] == record['body'], 'release metadata mismatch')
 
 
 def reconcile(version, commit, incoming=None):

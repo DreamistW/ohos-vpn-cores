@@ -41,31 +41,32 @@ class PublicationTest(unittest.TestCase):
     def test_historical_notes_preserve_body_and_skip_repeat(self):
         backfill = self.publish['backfill']
         records = [dict(id=i, tag_name=f'v0.1.{i}', name='old', body='original\r\nnotes', draft=False)
-                   for i in range(2)]
+                   for i in range(3)]
         writes = []
         def api(path, *args):
+            if path == 'releases?per_page=100':
+                return json.dumps(records)
             item = records[int(path[-1])]
             if args:
                 self.assertEqual(args[:2], ('-X', 'PATCH'))
                 fields = dict(value.split('=', 1) for value in args[3::2])
-                self.assertEqual(fields.pop('make_latest'), 'false')
-                self.assertEqual(set(fields), {'name', 'body'})
+                self.assertEqual(set(fields), {'name'})
                 item.update(fields)
                 writes.append(path)
             return json.dumps(item)
-        def git(action, ref):
-            index = [f'refs/tags/v0.1.{i}^{{commit}}:libtailscale/upstream.lock' for i in range(2)].index(ref)
-            lock = dict(core.read_lock(), tailscale_module=f'v1.106.{4+2*index}')
-            return '\n'.join(f'{k}={v}' for k, v in lock.items())
-        with patch.dict(backfill.__globals__, api=api, git=git):
+        with patch.dict(backfill.__globals__, api=api):
             backfill()
             backfill()
-        self.assertEqual(writes, ['releases/0', 'releases/1'])
-        for i, record in enumerate(records):
-            self.assertTrue(record['body'].endswith('original\r\nnotes'))
-            for value in (f'v1.106.{4+2*i}', core.read_lock()['wireguard_version'], core.read_lock()['go_version']):
-                self.assertIn(value, record['name'])
-                self.assertIn(value, record['body'])
+        self.assertEqual(writes, ['releases/0', 'releases/1', 'releases/2'])
+        for record in records:
+            self.assertEqual(record['name'], record['tag_name'])
+            self.assertEqual(record['body'], 'original\r\nnotes')
+        lock = core.read_lock()
+        with patch.dict(backfill.__globals__, git=lambda *args: '\n'.join(f'{k}={v}' for k,v in lock.items())):
+            title, body = self.publish['release_text']('v0.1.2', 'HEAD')
+        self.assertEqual(title, 'v0.1.2')
+        for key in ('tailscale_module', 'wireguard_version', 'go_version', 'go_toolchain_release'):
+            self.assertIn(lock[key], body)
 
 
 class ReleaseTest(unittest.TestCase):
