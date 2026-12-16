@@ -11,7 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import core_profile as core
-from release_checks import check_files, check_notices, digest, parse, require, unique
+from release_checks import CATALOG, check_catalog, check_files, check_notices, digest, parse, require, unique
 
 ARCHIVE = 'ohos-vpn-cores-arm64-v8a.tar.gz'
 MANIFEST = 'core-manifest.json'
@@ -55,20 +55,22 @@ def validate_dependencies(commit):
     def versions(lock):
         wg = re.fullmatch(r'v0\.0\.0-([0-9]{14})-[0-9a-f]{12}', lock['wireguard_version'])
         require(wg, 'bad WireGuard version')
-        result = [wg[1]]
-        for value in [lock['go_toolchain_release'], lock['tailscale_module'], 'v'+lock['go_version']]:
-            require(re.fullmatch(VERSION, value), 'unstable dependency')
-            result.append(tuple(map(int, value[1:].split('.'))))
-        return result
+        require(lock['upstream_go_tag'] == 'go'+lock['go_version'], 'Go tag mismatch')
+        port = core.toolchain_version(lock['go_toolchain_release'], lock['go_version'])
+        ts = lock['tailscale_module']
+        require(re.fullmatch(VERSION, ts), 'unstable dependency')
+        return wg[1], port, tuple(map(int, ts[1:].split('.')))
 
     before, after = versions(old), versions(new)
-    require(all(a <= b for a, b in zip(before, after)) and before[:3] != after[:3], 'not an upgrade')
+    if old['upstream_go_tag'] == new['upstream_go_tag']:
+        require(old['upstream_go_commit'] == new['upstream_go_commit'], 'upstream Go tag changed commit')
+    require(all(a <= b for a, b in zip(before, after)) and before != after, 'not an upgrade')
     if before[1] == after[1]:
         require(all(old[k] == new[k] for k in ('upstream_go_commit', 'go_version', 'go_toolchain_sha256')),
                 'same Go release changed identity')
     if before[0] == after[0]:
         require(all(old[k] == new[k] for k in ('wireguard_version', 'wireguard_sum')), 'WireGuard identity changed')
-    module = Path('go/go.mod').read_bytes().replace(b'go '+old['go_version'].encode(), b'go '+new['go_version'].encode())
+    module = (ROOT / 'go/go.mod').read_bytes().replace(b'go '+old['go_version'].encode(), b'go '+new['go_version'].encode())
     require(subprocess.check_output(['git', 'show', commit + ':go/go.mod']) == module, 'unexpected bridge module')
 
 
@@ -135,6 +137,8 @@ def verify(path, version, commit):
     expected[MANIFEST] = (json.dumps(manifest, indent=2)+'\n').encode()
     allowed = expected.keys() | {'libvpncore.so', 'libvpncore.h', 'core-build-id.txt', 'SHA256SUMS.json',
                                  'third_party_licenses/index.json'}
+    if version not in ('v0.1.0', 'v0.1.1'):
+        allowed.add(CATALOG)
     files = {}
     budget = 512 << 20
     with tarfile.open(path, 'r:gz') as archive:
@@ -147,6 +151,8 @@ def verify(path, version, commit):
             files[name] = archive.extractfile(item).read()
     require(all(files.get(k) == v for k, v in expected.items()), 'archive source or manifest mismatch')
     check_notices(files, profile, check_files(files, identity, profile))
+    if CATALOG in allowed:
+        check_catalog(files[CATALOG], profile, lock['core_profile_sha256'])
     return {MANIFEST: expected[MANIFEST], SUMS: f'{digest(path.read_bytes())}  {ARCHIVE}\n'.encode()}
 
 
@@ -171,6 +177,33 @@ def inventory(record):
     return result
 
 
+def release_text(version, commit, body=''):
+    lock = unique(line.split('=', 1) for line in git('show', commit + ':' + LOCK).splitlines())
+    ts, wg = lock['tailscale_module'], lock['wireguard_version']
+    go, port = lock['go_version'], lock['go_toolchain_release']
+    core.toolchain_version(port, go)
+    require(lock['upstream_go_tag'] == 'go'+go and re.fullmatch(VERSION, ts) and
+            re.fullmatch(r'v0\.0\.0-[0-9]{14}-[0-9a-f]{12}', wg), 'bad release versions')
+    title = f'VPN cores {version} | Tailscale {ts} | WireGuard {wg} | Go {go}'
+    summary = (f'- Tailscale (`tailscale.com`): `{ts}`\n'
+               f'- WireGuard (`github.com/tailscale/wireguard-go`): `{wg}`\n'
+               f'- Go: `{go}` (`go-ohos-port`: `{port}`)')
+    if body.replace('\r\n', '\n').startswith(summary):
+        return title, body
+    return title, summary + ('\n\n' + body if body else '')
+
+
+def backfill():
+    for version in ('v0.1.0', 'v0.1.1'):
+        record = parse(api('releases/tags/' + version))
+        require(record['tag_name'] == version and not record['draft'], 'unexpected historical release')
+        old = record['body'] or ''
+        title, body = release_text(version, f'refs/tags/{version}^{{commit}}', old)
+        if (title, body) != (record['name'], old):
+            api(f"releases/{int(record['id'])}", '-X', 'PATCH', '-f', 'name='+title,
+                '-f', 'body='+body, '-f', 'make_latest=false')
+
+
 def reconcile(version, commit, incoming=None):
     record = release(version)
     existing = inventory(record)
@@ -184,8 +217,9 @@ def reconcile(version, commit, incoming=None):
             (folder / name).write_bytes(data)
         require(all((folder / k).read_bytes() == v for k, v in existing.items()), 'conflicting published assets')
         if not record:
+            title, body = release_text(version, commit)
             record = parse(api('releases', '-f', 'tag_name='+version, '-f', 'target_commitish='+commit,
-                               '-f', 'name=VPN cores '+version, '-F', 'draft=true', '-F', 'generate_release_notes=true'))
+                               '-f', 'name='+title, '-f', 'body='+body, '-F', 'draft=true', '-F', 'generate_release_notes=true'))
         rid = int(record['id'])
         for name in ASSETS:  # Archive first: sidecars are recoverable from its exact bytes.
             if name not in existing:
@@ -200,6 +234,13 @@ def reconcile(version, commit, incoming=None):
 
 
 def main():
+    if sys.argv[1] == 'backfill':
+        return backfill()
+    if sys.argv[1] == 'notes':
+        title, body = release_text(os.environ['VERSION'], os.environ['GITHUB_SHA'])
+        Path('release-notes.md').write_text(body+'\n')
+        print(title)
+        return
     base, version, tag = current()
     if sys.argv[1] == 'check':
         if not reconcile(version, tag):

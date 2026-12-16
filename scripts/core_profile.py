@@ -61,12 +61,22 @@ def protocol_modules(profile):
     return {'tailscale.com': profile['tailscale_module'], profile['wireguard_module']: profile['wireguard_version']}
 
 
+def toolchain_version(tag, go):
+    """Order ports by upstream Go first; the original release predates numbered revisions."""
+    if (tag, go) == ('v0.2.0', '1.27.5'):
+        return (1, 27, 5, 0)
+    match = re.fullmatch(r'go(1\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))-ohos\.([1-9][0-9]*)', tag)
+    if not match or match[1] != go:
+        raise ValueError('invalid toolchain release or Go version mismatch')
+    return (*map(int, go.split('.')), int(match[2]))
+
+
 def toolchain_identity():
     """Go 身份只依赖 Go 源和平台补丁，不随协议清单改变。"""
     profile = load_profile()
     lock = read_lock()
-    if (not re.fullmatch(r'v\d+\.\d+\.\d+', lock['go_toolchain_release']) or
-            lock['go_toolchain_repository'] != 'https://github.com/DreamistW/go-ohos-port' or
+    toolchain_version(lock['go_toolchain_release'], lock['go_version'])
+    if (lock['go_toolchain_repository'] != 'https://github.com/DreamistW/go-ohos-port' or
             not re.fullmatch('[a-f0-9]{40}', lock['upstream_go_commit']) or
             not re.fullmatch('[a-f0-9]{64}', lock['go_toolchain_sha256']) or
             lock['go_toolchain_sha256'] == '0' * 64 or lock['go_toolchain_asset'] != 'go-ohos-linux-amd64.tar.gz'):

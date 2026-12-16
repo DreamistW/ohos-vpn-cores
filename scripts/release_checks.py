@@ -88,6 +88,43 @@ def check_files(files, build_id, profile):
     return modules
 
 
+CATALOG = 'security-patch-catalog.json'
+
+
+def check_catalog(data, profile, profile_sha):
+    """发布和恢复均按实际 profile 校验安全清单，拒绝混入其他版本的数据。"""
+    require(0 < len(data) <= 2 << 20, 'invalid security catalog size')
+    catalog = parse(data)
+    require(catalog['schema'] == 1 and catalog['coreManifestSha256'] == profile_sha and
+            catalog['provenance'] == 'upstream-release', 'security catalog identity mismatch')
+    groups = unique((g['id'], g) for g in catalog['groups'])
+    require({'tailscale', 'libtailscale', 'go-standard', 'go-toolchain'} <= groups.keys(),
+            'missing security groups')
+    versions = {'tailscale': profile['tailscale_module'], 'libtailscale': profile['libtailscale_commit'][:7],
+                'go-standard': profile['go_version'], 'go-toolchain': profile['go_version'],
+                'wireguard': profile['wireguard_version'], 'wireguard-go': profile['wireguard_version']}
+    for key, group in groups.items():
+        expected = versions.get(key) or profile['modules'].get(group['name'])
+        require(expected and group['version'] == expected, 'security group version mismatch: ' + key)
+        for field in ('advisories', 'cves'):
+            entries = group[field]
+            require(isinstance(entries, list) and len(entries) == len(set(entries)), 'duplicate security entry')
+        for cve in group['cves']:
+            require(re.fullmatch(r'CVE-\d{4}-\d{4,}', cve) and cve in catalog['references'],
+                    'missing security reference: ' + cve)
+            ref = catalog['references'][cve]
+            source = group['sourceModule']
+            repo = {'stdlib': 'golang/go', 'toolchain': 'golang/go', 'tailscale.com': 'tailscale/tailscale',
+                    'github.com/tailscale/wireguard-go': 'tailscale/wireguard-go'}.get(source)
+            if re.fullmatch(r'golang.org/x/[a-z0-9]+', source):
+                repo = 'golang/' + source.split('/')[-1]
+            require(repo and source in ref['affectedModules'] and re.fullmatch(r'GO-\d{4}-\d{4,}', ref['report'])
+                    and ref['url'] == 'https://pkg.go.dev/vuln/' + ref['report'] and ref['fixes'] and all(
+                        re.fullmatch(r'https://go\.dev/cl/[0-9]+', fix) or
+                        re.fullmatch('https://github\\.com/' + re.escape(repo) + '/commit/[a-f0-9]{40}', fix)
+                        for fix in ref['fixes']), 'wrong security reference source: ' + cve)
+
+
 def check_notices(files, profile, modules):
     """许可索引必须覆盖实际链接模块，所有许可文本逐文件核对。"""
     root = 'third_party_licenses/'

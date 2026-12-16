@@ -15,6 +15,7 @@ python3 scripts/prepare-libtailscale-source.py --work-root "$CORE_SOURCE_WORK"
 export OHOS_GO_ROOT="$TOOLCHAIN_WORK/target"
 export DEVECO_CLI_CLT_PATH="$VERIFIED_CLT_ROOT"
 bash scripts/build-core-ohos.sh "$CORE_SOURCE_WORK/source"
+python3 scripts/security_catalog.py --output dist/security-patch-catalog.json
 python3 scripts/package-core.py
 ```
 
@@ -22,15 +23,20 @@ python3 scripts/package-core.py
 
 ## 工具链更新与发布
 
-- 首次锁定运行 `python3 scripts/update-toolchain.py --tag v0.2.0`，核对 GitHub Release 资产摘要与 `toolchain-manifest.json`。后续 `python3 scripts/update-toolchain.py --bump` 检查最新稳定版，并在升级时递增 `VERSION` 的补丁号。锁中 `go_version` 不带 `go`，profile 和核心 manifest 使用 `go` 前缀。依赖补丁中的 `go` 指令是模块最低版本。
+- `python3 scripts/update-toolchain.py --bump` 检查最新稳定版，核对 GitHub Release 资产摘要和 `toolchain-manifest.json`，仅在升级时递增 VPN `VERSION` 的补丁号。可加 `--tag go1.27.5-ohos.1` 指定工具链。锁中 `go_version` 不带 `go`，profile 和核心 manifest 使用 `go` 前缀。依赖补丁中的 `go` 指令是模块最低版本。
 - 完整保留工具链工作目录。`python3 scripts/prepare-ohos-go-toolchain.py --work-root "$TOOLCHAIN_WORK" --verify-only` 只校验。安装树、归档或身份不匹配时使用新目录；不会从本地文件重建信任记录。
 - 手动发布可推送与 `VERSION` 一致的新标签。每日自动升级由下面的工作流直接完成构建、打标签及发布。
 - 下载 `ohos-vpn-cores-arm64-v8a.tar.gz`，先用同版 `SHA256SUMS.txt` 执行 `sha256sum -c SHA256SUMS.txt`。归档根含库、头文件、构建 ID、摘要、原始 profile、锁、`core-manifest.json` 与许可。CI 从实际 ELF 重新收集依赖许可，并用 API 26 Clang 链接同时引用两种协议的 C 消费库。
 
-## 自动升级 Tailscale 与 WireGuard
+- 从 `v0.1.2` 起，校验归档后可用 `tar -xOf ohos-vpn-cores-arm64-v8a.tar.gz security-patch-catalog.json` 读取归档根的安全补丁清单。消费端应将清单与同包 `core-profile.json`、`upstream.lock` 和 `core-manifest.json` 一起保存、核对，按实际采用的核心版本审查补丁；旧版归档缺少清单不代表没有安全风险。
+- 本地打包时，在构建完成后执行 `python3 scripts/security_catalog.py --output dist/security-patch-catalog.json`，再运行 `python3 scripts/package-core.py`。生成器以 `patches/security-baseline.json` 为已审核基线，结合实际链接模块、Go 漏洞库、Tailscale 公告和 GitHub 安全公告筛选新增修复。证据不足的记录在构建日志中标记为 `REVIEW`，不列入已修复清单。
+
+## 自动升级 Go、Tailscale 与 WireGuard
 
 在 **Actions → Check Go, Tailscale and WireGuard updates → Run workflow** 选择 `tailscale`、`wireguard`、`go-ohos-port` 或 `all`。每日 03:17 UTC 也会检查全部来源。升级只在 `main` 上发起，仓库规则需允许 Actions 写入本仓库 `main`、新标签和 Release。
 
+- `go-ohos-port` 使用 `go1.x.y-ohos.N`，先比较实际 Go 版本，再按数字比较同版修订号 `N`。旧 `v0.2.0` 对应 Go 1.27.5 修订 0；可直接升级至 `go1.27.5-ohos.1`。标签与清单不符、Go 降级或同版修订回退都会终止更新。
+- VPN 发布仍使用独立的 `v0.x.y`。两条发布流程均从发布提交的锁自动写入 Release 标题和正文，列出 Tailscale、WireGuard 完整伪版本和 Go 版本，正文另列工具链标签。推送 `main` 时独立任务按 `v0.1.0`、`v0.1.1` 各自标签的锁补齐历史说明，保留原正文和资产。
 - Tailscale 跟踪 `tailscale.com` 稳定版本；WireGuard 跟踪实际链接的 `github.com/tailscale/wireguard-go`，使用 Go 解析出的精确版本和模块摘要。两协议共用一份 WireGuard 实现。Tailscale 升级若要求更新的 WireGuard，按 Go 模块解析结果一并更新；不回退已采用的新版本。
 - 每轮先核对 `VERSION` 标签与最近修改版本号的提交，验证 Release 归档、清单和摘要。若发布中断，已有归档可直接补齐缺少的清单或摘要并完成草稿；缺少归档时本轮只从标签重建补发。标签、提交或已上传资产身份冲突时停止，不覆盖资产，也不进入下一次升级。
 - `all` 在 `contents: read` 任务中按 Go → Tailscale → WireGuard 顺序生成一个候选，`VERSION` 补丁号只递增一次。无更新就跳过构建；任一步失败会终止本轮，可单独选择组件重试。候选使用锁定的 OHOS Go 工具链交叉编译并链接 API 26 C 调用方。

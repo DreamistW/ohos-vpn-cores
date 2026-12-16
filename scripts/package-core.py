@@ -6,7 +6,7 @@ import subprocess
 import tarfile
 
 from core_profile import PROJECT, LOCK, MANIFEST, compute_build_id, load_profile, read_lock, sha256, toolchain_identity
-from release_checks import check_files, check_notices, require
+from release_checks import CATALOG, check_catalog, check_files, check_notices, require
 
 ASSET = 'ohos-vpn-cores-arm64-v8a.tar.gz'
 
@@ -36,6 +36,8 @@ def main():
         files[name] = path.read_bytes()
         require(files[name], 'empty notice: ' + name)
     check_notices(files, profile, modules)
+    files[CATALOG] = (dist / CATALOG).read_bytes()
+    check_catalog(files[CATALOG], profile, lock['core_profile_sha256'])
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=PROJECT, text=True).strip()
     manifest = dict(schema=1, version=version, sourceCommit=commit, buildId=build_id, abiVersion=1,
                     target='openharmony/arm64', goVersion=lock['upstream_go_tag'],

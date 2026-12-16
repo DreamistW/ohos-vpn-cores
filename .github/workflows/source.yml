@@ -13,6 +13,20 @@ on:
 permissions:
   contents: read
 jobs:
+  historical-release-notes:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: historical-release-notes
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 .github/publish.py backfill
+        env:
+          GH_TOKEN: ${{ github.token }}
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -40,6 +54,7 @@ jobs:
           fi
       - run: python3 scripts/audit-public.py
       - run: python3 scripts/test-update-protocols.py
+      - run: python3 scripts/test-security-catalog.py
       - run: python3 scripts/test-core-profile.py && python3 scripts/test-assemble-core.py && python3 scripts/test-release.py
       - run: python3 -m py_compile scripts/*.py examples/harmonyos/install.py
       - run: for file in scripts/*.sh; do bash -n "$file"; done
@@ -55,6 +70,11 @@ jobs:
           OHOS_SDK_NATIVE: ${{ runner.temp }}/sdk/native
         run: |
           bash scripts/build-core-ohos.sh "$RUNNER_TEMP/upstream/source"
+      - name: Resolve security advisories and package verified core
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/security_catalog.py --output dist/security-patch-catalog.json
           python3 scripts/package-core.py
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -73,6 +93,9 @@ jobs:
       contents: write
     concurrency: release-${{ needs.build.outputs.release }}
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: vpn-cores
@@ -88,5 +111,6 @@ jobs:
             gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA" ||
               test "$(gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --jq .object.sha)" = "$GITHUB_SHA"
           fi
-          gh release create "$VERSION" --verify-tag --generate-notes --title "VPN cores $VERSION" \
+          title=$(python3 .github/publish.py notes)
+          gh release create "$VERSION" --verify-tag --generate-notes --title "$title" --notes-file release-notes.md \
             ohos-vpn-cores-arm64-v8a.tar.gz core-manifest.json SHA256SUMS.txt

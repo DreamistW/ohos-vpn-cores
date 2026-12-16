@@ -222,7 +222,7 @@
     "honnef.co/go/tools": "v0.8.1",
     "tailscale.com": "v1.106.6"
   },
-  "profile": "go1275-port-v020-ts11066",
+  "profile": "go1275-port-ohos1-ts11066",
   "schema": 1,
   "tailscale_module": "v1.106.6",
   "wireguard_module": "github.com/tailscale/wireguard-go",

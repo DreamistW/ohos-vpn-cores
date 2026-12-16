@@ -14,6 +14,60 @@ from unittest.mock import patch
 import core_profile as core
 
 
+class PublicationTest(unittest.TestCase):
+    def setUp(self):
+        self.publish = runpy.run_path(str(core.PROJECT / '.github/publish.py'))
+
+    def test_port_order_and_publish_gate(self):
+        validate = self.publish['validate_dependencies']
+        old = dict(core.read_lock(), go_version='1.27.5', upstream_go_tag='go1.27.5', go_toolchain_release='v0.2.0')
+        module = (core.PROJECT / 'go/go.mod').read_bytes()
+        with patch.object(core, 'read_lock', return_value=old), patch.object(subprocess, 'check_output') as show:
+            def check(tag, go='1.27.5'):
+                new = dict(old, go_toolchain_release=tag, go_version=go, upstream_go_tag='go'+go)
+                show.side_effect = ['\n'.join(f'{k}={v}' for k, v in new.items()),
+                                    module.replace(b'go 1.27.5', b'go '+go.encode())]
+                validate('candidate')
+            check('go1.27.5-ohos.1')
+            old['go_toolchain_release'] = 'go1.27.5-ohos.9'
+            check('go1.27.5-ohos.10')
+            check('go1.27.6-ohos.1', '1.27.6')
+            for tag, go in [('v0.2.0', '1.27.5'), ('go1.27.5-ohos.8', '1.27.5'),
+                            ('go1.27.4-ohos.99', '1.27.4'), ('go1.27.6-ohos.1', '1.27.5'),
+                            ('go1.27.5-ohos.010', '1.27.5')]:
+                with self.subTest(tag=tag), self.assertRaises(ValueError):
+                    check(tag, go)
+
+    def test_historical_notes_preserve_body_and_skip_repeat(self):
+        backfill = self.publish['backfill']
+        records = [dict(id=i, tag_name=f'v0.1.{i}', name='old', body='original\r\nnotes', draft=False)
+                   for i in range(2)]
+        writes = []
+        def api(path, *args):
+            item = records[int(path[-1])]
+            if args:
+                self.assertEqual(args[:2], ('-X', 'PATCH'))
+                fields = dict(value.split('=', 1) for value in args[3::2])
+                self.assertEqual(fields.pop('make_latest'), 'false')
+                self.assertEqual(set(fields), {'name', 'body'})
+                item.update(fields)
+                writes.append(path)
+            return json.dumps(item)
+        def git(action, ref):
+            index = [f'refs/tags/v0.1.{i}^{{commit}}:libtailscale/upstream.lock' for i in range(2)].index(ref)
+            lock = dict(core.read_lock(), tailscale_module=f'v1.106.{4+2*index}')
+            return '\n'.join(f'{k}={v}' for k, v in lock.items())
+        with patch.dict(backfill.__globals__, api=api, git=git):
+            backfill()
+            backfill()
+        self.assertEqual(writes, ['releases/0', 'releases/1'])
+        for i, record in enumerate(records):
+            self.assertTrue(record['body'].endswith('original\r\nnotes'))
+            for value in (f'v1.106.{4+2*i}', core.read_lock()['wireguard_version'], core.read_lock()['go_version']):
+                self.assertIn(value, record['name'])
+                self.assertIn(value, record['body'])
+
+
 class ReleaseTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -77,7 +131,7 @@ class ReleaseTest(unittest.TestCase):
 
     def test_upgrade(self):
         update = runpy.run_path(str(self.scripts / 'update-toolchain.py'))['update']
-        tag = 'v999.1.2'
+        tag = 'go1.99.1-ohos.1'
         manifest = dict(schema=1, version=tag, goVersion='go1.99.1', goCommit='b'*40, sourceCommit='c'*40,
                         asset=core.read_lock()['go_toolchain_asset'], target='openharmony/arm64', sha256=self.digest)
         old = core.toolchain_identity()
@@ -86,6 +140,13 @@ class ReleaseTest(unittest.TestCase):
         update(manifest, tag, self.digest, True)
         self.assertNotEqual(old, core.toolchain_identity())
         self.assertEqual(core.load_profile()['go_version'], 'go1.99.1')
+        version = (self.root / 'VERSION').read_bytes()
+        update(manifest, tag, self.digest, True)
+        for older, go in [('go1.98.9-ohos.99', 'go1.98.9'), ('v0.2.0', 'go1.27.5'),
+                          ('go1.99.1-ohos.2', 'go1.99.0')]:
+            with self.assertRaises(ValueError):
+                update(dict(manifest, version=older, goVersion=go), older, self.digest, True)
+        self.assertEqual(version, (self.root / 'VERSION').read_bytes())
         self.assertNotIn(b'\r', core.MANIFEST.read_bytes() + core.LOCK.read_bytes())
         with self.assertRaises(ValueError):
             update(dict(manifest, goCommit='d'*40), tag, self.digest, True)
@@ -180,9 +241,20 @@ class ReleaseTest(unittest.TestCase):
             (dist / 'SHA256SUMS.json').write_text(json.dumps(sums))
         artifacts(header, binary)
         package = runpy.run_path(str(self.scripts / 'package-core.py'))
+        catalog = dict(schema=1, provenance='upstream-release', references={},
+                       coreManifestSha256=core.read_lock()['core_profile_sha256'], groups=[
+                           dict(id=key, name=key, version=value, cves=[], advisories=[]) for key, value in (
+                               ('tailscale', profile['tailscale_module']), ('libtailscale', profile['libtailscale_commit'][:7]),
+                               ('go-standard', profile['go_version']), ('go-toolchain', profile['go_version']))])
+        security = dist / 'security-patch-catalog.json'
+        security.write_bytes(json.dumps(dict(catalog, coreManifestSha256='0'*64)).encode())
+        with self.assertRaisesRegex(ValueError, 'security catalog identity'):
+            package['main']()
+        security.write_bytes(json.dumps(catalog).encode())
         with patch('subprocess.check_output', return_value='d'*40):
             package['main']()
         with tarfile.open(dist / package['ASSET']) as archive:
+            self.assertEqual(json.load(archive.extractfile(security.name)), catalog)
             self.assertEqual(archive.extractfile('core-profile.json').read(), core.MANIFEST.read_bytes())
             self.assertEqual(archive.extractfile('upstream.lock').read(), core.LOCK.read_bytes())
             self.assertEqual(json.load(archive.extractfile('core-manifest.json'))['buildId'], identity)

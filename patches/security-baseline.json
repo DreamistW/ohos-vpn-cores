@@ -1,0 +1,549 @@
+{
+  "schema": 1,
+  "groups": [
+    {
+      "id": "tailscale",
+      "name": "Tailscale",
+      "version": "v1.106.6",
+      "sourceModule": "stdlib",
+      "cves": [
+        "CVE-2026-111943"
+      ],
+      "advisories": [
+        "TS-2026-011",
+        "TS-2026-013"
+      ]
+    },
+    {
+      "id": "libtailscale",
+      "name": "libtailscale",
+      "version": "ac7ed43",
+      "sourceModule": "",
+      "cves": [],
+      "advisories": [
+        "TS-2026-012"
+      ]
+    },
+    {
+      "id": "go-standard",
+      "name": "Go 标准库",
+      "version": "go1.27.5",
+      "sourceModule": "stdlib",
+      "cves": [
+        "CVE-2026-39821",
+        "CVE-2026-46600",
+        "CVE-2026-33818",
+        "CVE-2026-56859",
+        "CVE-2026-56853",
+        "CVE-2026-56862",
+        "CVE-2026-56858",
+        "CVE-2026-56860",
+        "CVE-2026-94448",
+        "CVE-2026-97030",
+        "CVE-2026-78659",
+        "CVE-2026-56866",
+        "CVE-2026-97031",
+        "CVE-2026-94440",
+        "CVE-2026-78667",
+        "CVE-2026-78660",
+        "CVE-2026-78669",
+        "CVE-2026-78663",
+        "CVE-2026-94439",
+        "CVE-2026-97032",
+        "CVE-2026-111943",
+        "CVE-2026-97054"
+      ],
+      "advisories": []
+    },
+    {
+      "id": "go-toolchain",
+      "name": "Go 构建工具",
+      "version": "go1.27.5",
+      "sourceModule": "toolchain",
+      "cves": [
+        "CVE-2026-56864",
+        "CVE-2026-56865",
+        "CVE-2026-94444",
+        "CVE-2026-94447",
+        "CVE-2026-97033",
+        "CVE-2026-97034",
+        "CVE-2026-97035",
+        "CVE-2026-97037",
+        "CVE-2026-97038",
+        "CVE-2026-97039",
+        "CVE-2026-97040",
+        "CVE-2026-97041",
+        "CVE-2026-97042",
+        "CVE-2026-97043"
+      ],
+      "advisories": []
+    },
+    {
+      "id": "x-net",
+      "name": "golang.org/x/net",
+      "version": "v0.62.0",
+      "sourceModule": "golang.org/x/net",
+      "cves": [
+        "CVE-2026-78659",
+        "CVE-2026-78660",
+        "CVE-2026-78669",
+        "CVE-2026-78663",
+        "CVE-2026-97032"
+      ],
+      "advisories": []
+    },
+    {
+      "id": "x-crypto",
+      "name": "golang.org/x/crypto",
+      "version": "v0.59.0",
+      "sourceModule": "golang.org/x/crypto",
+      "cves": [
+        "CVE-2026-56854",
+        "CVE-2026-78662",
+        "CVE-2026-56855"
+      ],
+      "advisories": []
+    },
+    {
+      "id": "x-text",
+      "name": "golang.org/x/text",
+      "version": "v0.44.0",
+      "sourceModule": "golang.org/x/text",
+      "cves": [
+        "CVE-2026-56851"
+      ],
+      "advisories": []
+    },
+    {
+      "id": "x-mod",
+      "name": "golang.org/x/mod",
+      "version": "v0.43.0",
+      "sourceModule": "golang.org/x/mod",
+      "cves": [
+        "CVE-2026-56864",
+        "CVE-2026-56865"
+      ],
+      "advisories": []
+    }
+  ],
+  "references": {
+    "CVE-2026-111943": {
+      "report": "GO-2026-6809",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6809",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/851047"
+      ]
+    },
+    "CVE-2026-33818": {
+      "report": "GO-2026-5972",
+      "url": "https://pkg.go.dev/vuln/GO-2026-5972",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/814980"
+      ]
+    },
+    "CVE-2026-39821": {
+      "report": "GO-2026-5026",
+      "url": "https://pkg.go.dev/vuln/GO-2026-5026",
+      "affectedModules": [
+        "golang.org/x/net",
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/767220"
+      ]
+    },
+    "CVE-2026-46600": {
+      "report": "GO-2026-5942",
+      "url": "https://pkg.go.dev/vuln/GO-2026-5942",
+      "affectedModules": [
+        "golang.org/x/net",
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/786345"
+      ]
+    },
+    "CVE-2026-56851": {
+      "report": "GO-2026-6629",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6629",
+      "affectedModules": [
+        "golang.org/x/text"
+      ],
+      "fixes": [
+        "https://go.dev/cl/793360"
+      ]
+    },
+    "CVE-2026-56853": {
+      "report": "GO-2026-6089",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6089",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/795540"
+      ]
+    },
+    "CVE-2026-56854": {
+      "report": "GO-2026-6303",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6303",
+      "affectedModules": [
+        "golang.org/x/crypto"
+      ],
+      "fixes": [
+        "https://go.dev/cl/797040"
+      ]
+    },
+    "CVE-2026-56855": {
+      "report": "GO-2026-6355",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6355",
+      "affectedModules": [
+        "golang.org/x/crypto"
+      ],
+      "fixes": [
+        "https://go.dev/cl/826524"
+      ]
+    },
+    "CVE-2026-56858": {
+      "report": "GO-2026-6091",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6091",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/807100"
+      ]
+    },
+    "CVE-2026-56859": {
+      "report": "GO-2026-6088",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6088",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/803320"
+      ]
+    },
+    "CVE-2026-56860": {
+      "report": "GO-2026-6218",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6218",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/803681"
+      ]
+    },
+    "CVE-2026-56862": {
+      "report": "GO-2026-6090",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6090",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/804261"
+      ]
+    },
+    "CVE-2026-56864": {
+      "report": "GO-2026-6180",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6180",
+      "affectedModules": [
+        "golang.org/x/mod",
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/815000",
+        "https://go.dev/cl/815020"
+      ]
+    },
+    "CVE-2026-56865": {
+      "report": "GO-2026-6179",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6179",
+      "affectedModules": [
+        "golang.org/x/mod",
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/814960",
+        "https://go.dev/cl/815020"
+      ]
+    },
+    "CVE-2026-56866": {
+      "report": "GO-2026-6605",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6605",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/847306"
+      ]
+    },
+    "CVE-2026-78659": {
+      "report": "GO-2026-6603",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6603",
+      "affectedModules": [
+        "golang.org/x/net",
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/847185",
+        "https://go.dev/cl/847314"
+      ]
+    },
+    "CVE-2026-78660": {
+      "report": "GO-2026-6610",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6610",
+      "affectedModules": [
+        "golang.org/x/net",
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/835145",
+        "https://go.dev/cl/836385"
+      ]
+    },
+    "CVE-2026-78662": {
+      "report": "GO-2026-6354",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6354",
+      "affectedModules": [
+        "golang.org/x/crypto"
+      ],
+      "fixes": [
+        "https://go.dev/cl/826504"
+      ]
+    },
+    "CVE-2026-78663": {
+      "report": "GO-2026-6612",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6612",
+      "affectedModules": [
+        "golang.org/x/net",
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/847187",
+        "https://go.dev/cl/847310"
+      ]
+    },
+    "CVE-2026-78667": {
+      "report": "GO-2026-6609",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6609",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/847309"
+      ]
+    },
+    "CVE-2026-78669": {
+      "report": "GO-2026-6611",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6611",
+      "affectedModules": [
+        "golang.org/x/net",
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/847186",
+        "https://go.dev/cl/847308"
+      ]
+    },
+    "CVE-2026-94439": {
+      "report": "GO-2026-6613",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6613",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/847311"
+      ]
+    },
+    "CVE-2026-94440": {
+      "report": "GO-2026-6608",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6608",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/847307"
+      ]
+    },
+    "CVE-2026-94444": {
+      "report": "GO-2026-6601",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6601",
+      "affectedModules": [
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/840685"
+      ]
+    },
+    "CVE-2026-94447": {
+      "report": "GO-2026-6602",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6602",
+      "affectedModules": [
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/840785"
+      ]
+    },
+    "CVE-2026-94448": {
+      "report": "GO-2026-6599",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6599",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/839866"
+      ]
+    },
+    "CVE-2026-97030": {
+      "report": "GO-2026-6600",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6600",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/840925"
+      ]
+    },
+    "CVE-2026-97031": {
+      "report": "GO-2026-6607",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6607",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/847312"
+      ]
+    },
+    "CVE-2026-97032": {
+      "report": "GO-2026-6617",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6617",
+      "affectedModules": [
+        "golang.org/x/net",
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/847188",
+        "https://go.dev/cl/847313"
+      ]
+    },
+    "CVE-2026-97033": {
+      "report": "GO-2026-6858",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6858",
+      "affectedModules": [
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/862146"
+      ]
+    },
+    "CVE-2026-97034": {
+      "report": "GO-2026-6857",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6857",
+      "affectedModules": [
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/862147"
+      ]
+    },
+    "CVE-2026-97035": {
+      "report": "GO-2026-6856",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6856",
+      "affectedModules": [
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/862148"
+      ]
+    },
+    "CVE-2026-97037": {
+      "report": "GO-2026-6854",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6854",
+      "affectedModules": [
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/862150"
+      ]
+    },
+    "CVE-2026-97038": {
+      "report": "GO-2026-6853",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6853",
+      "affectedModules": [
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/862151"
+      ]
+    },
+    "CVE-2026-97039": {
+      "report": "GO-2026-6852",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6852",
+      "affectedModules": [
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/862152"
+      ]
+    },
+    "CVE-2026-97040": {
+      "report": "GO-2026-6851",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6851",
+      "affectedModules": [
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/862153"
+      ]
+    },
+    "CVE-2026-97041": {
+      "report": "GO-2026-6850",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6850",
+      "affectedModules": [
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/862154"
+      ]
+    },
+    "CVE-2026-97042": {
+      "report": "GO-2026-6849",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6849",
+      "affectedModules": [
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/862155"
+      ]
+    },
+    "CVE-2026-97043": {
+      "report": "GO-2026-6848",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6848",
+      "affectedModules": [
+        "toolchain"
+      ],
+      "fixes": [
+        "https://go.dev/cl/862156"
+      ]
+    },
+    "CVE-2026-97054": {
+      "report": "GO-2026-6859",
+      "url": "https://pkg.go.dev/vuln/GO-2026-6859",
+      "affectedModules": [
+        "stdlib"
+      ],
+      "fixes": [
+        "https://go.dev/cl/862185"
+      ]
+    }
+  },
+  "advisorySource": "https://tailscale.com/security-bulletins",
+  "provenance": "upstream-release"
+}

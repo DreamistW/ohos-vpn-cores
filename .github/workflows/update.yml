@@ -71,6 +71,7 @@ jobs:
             python3 scripts/audit-public.py
             python3 scripts/test-core-profile.py
             python3 scripts/test-update-protocols.py
+            python3 scripts/test-security-catalog.py
             python3 scripts/test-assemble-core.py
             python3 scripts/test-release.py
             git config user.name 'github-actions[bot]'
@@ -95,6 +96,14 @@ jobs:
           python3 scripts/prepare-libtailscale-source.py --work-root "$RUNNER_TEMP/upstream"
           wait "$sdk"
           bash scripts/build-core-ohos.sh "$RUNNER_TEMP/upstream/source"
+      - name: Resolve security advisories and package verified core
+        if: steps.prepare.outputs.ready == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -f scripts/security_catalog.py ]]; then
+            python3 scripts/security_catalog.py --output dist/security-patch-catalog.json
+          fi
           python3 scripts/package-core.py
           git diff --exit-code HEAD
           if [[ -z $REBUILD ]]; then cp "$RUNNER_TEMP/candidate.bundle" dist/; fi

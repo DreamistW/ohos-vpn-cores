@@ -5,7 +5,7 @@ import json
 import re
 import urllib.request
 
-from core_profile import LOCK, MANIFEST, PROJECT, read_lock, sha256
+from core_profile import LOCK, MANIFEST, PROJECT, read_lock, sha256, toolchain_version
 
 REPO = 'DreamistW/go-ohos-port'
 ASSET = 'go-ohos-linux-amd64.tar.gz'
@@ -26,17 +26,23 @@ def update(manifest, tag, archive_digest, bump):
             archive_digest == '0' * 64 or manifest['sha256'] != archive_digest or
             not all(re.fullmatch('[a-f0-9]{40}', manifest[k]) for k in ('goCommit', 'sourceCommit'))):
         raise ValueError('invalid release manifest or asset digest')
-    current = semver(lock['go_toolchain_release'])
-    if semver(tag) < current:
+    current = toolchain_version(lock['go_toolchain_release'], lock['go_version'])
+    target = toolchain_version(tag, go)
+    if manifest['goVersion'] != 'go' + go or lock['upstream_go_tag'] != 'go' + lock['go_version']:
+        raise ValueError('invalid Go tag')
+    if target < current:
         raise ValueError('refusing toolchain downgrade')
-    if semver(tag) == current:
+    if go == lock['go_version'] and manifest['goCommit'] != lock['upstream_go_commit']:
+        raise ValueError('upstream Go tag changed commit')
+    if target == current:
         if (lock['go_version'] != go or lock['upstream_go_commit'] != manifest['goCommit'] or
                 lock['go_toolchain_sha256'] not in ('', archive_digest)):
             raise ValueError('same release changed identity')
         if lock['go_toolchain_sha256']:
             return
     profile = json.loads(MANIFEST.read_bytes())
-    name = 'go%s-port-v%s-ts%s' % tuple(s.replace('.', '') for s in (go, tag[1:], profile['tailscale_module'][1:]))
+    port = 'ohos' + str(target[-1]) if target[-1] else 'v020'
+    name = 'go%s-port-%s-ts%s' % (go.replace('.', ''), port, profile['tailscale_module'][1:].replace('.', ''))
     profile.update(go_version='go' + go, profile=name)
     data = (json.dumps(profile, indent=2, sort_keys=True) + '\n').encode()
     lock.update(upstream_go_tag='go' + go, upstream_go_commit=manifest['goCommit'], go_version=go,
@@ -61,8 +67,6 @@ def main():
     with urllib.request.urlopen(f'https://api.github.com/repos/{REPO}/releases/{endpoint}', timeout=60) as response:
         release = json.load(response)
     tag = release['tag_name']
-    if not args.tag and semver(tag) <= semver(read_lock()['go_toolchain_release']):
-        return
     if release['draft'] or release['prerelease'] or (args.tag and tag != args.tag):
         raise ValueError('unexpected release')
     assets = {a['name']: a for a in release['assets']}
