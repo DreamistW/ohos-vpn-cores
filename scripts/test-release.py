@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Exercise release boundaries without downloading or running a toolchain."""
+import json
+import os
+import subprocess
+import re
+from pathlib import Path
+import runpy
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import core_profile as core
+
+
+class ReleaseTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / 'fixture'
+        self.work = self.root / 'work'
+        self.work.mkdir(parents=True)
+        self.scripts = core.PROJECT / 'scripts'
+        for key, source in [('MANIFEST', core.MANIFEST), ('LOCK', core.LOCK),
+                            ('VERSION', core.PROJECT / 'VERSION'), ('MODULE', core.PROJECT / 'go/go.mod')]:
+            dest = self.root / source.relative_to(core.PROJECT)
+            dest.parent.mkdir(exist_ok=True)
+            dest.write_bytes(source.read_bytes())
+            if key in ('MANIFEST', 'LOCK'):
+                self.enterContext(patch.object(core, key, dest))
+        self.enterContext(patch.object(core, 'PROJECT', self.root))
+        self.target = self.work / 'target'
+        for name in (*core.TOOLS, 'src/runtime/example.go'):
+            path = self.target / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+        archive = self.work / core.read_lock()['go_toolchain_asset']
+        with tarfile.open(archive, 'w:gz') as out:
+            out.add(self.target, arcname='go')
+        self.digest = core.sha256(archive.read_bytes())
+        lock = core.read_lock()
+        lock['go_toolchain_sha256'] = self.digest
+        core.LOCK.write_bytes(''.join(f'{k}={v}\n' for k, v in lock.items()).encode())
+        (self.work / '.homoxnet-isolated-toolchain').write_text(core.toolchain_identity())
+
+    def prepare(self, work, *flags):
+        with patch('sys.argv', ['prepare', '--work-root', str(work), *flags]):
+            runpy.run_path(str(self.scripts / 'prepare-ohos-go-toolchain.py'))['main']()
+
+    def test_read_only(self):
+        absent = self.work / 'absent'
+        with self.assertRaises(ValueError):
+            self.prepare(absent, '--verify-only')
+        self.assertFalse(absent.exists())
+        def snapshot():
+            return {p: p.stat().st_mtime_ns for p in self.work.rglob('*')}
+        before = snapshot()
+        with patch('subprocess.check_output', side_effect=[core.read_lock()['upstream_go_tag'], 'openharmony/arm64']):
+            self.prepare(self.work, '--verify-only')
+        self.assertEqual(before, snapshot())
+
+    def test_reuse_fails_before_execution(self):
+        with patch('subprocess.check_output') as execute:
+            for name in ('bin/go', 'src/runtime/example.go', 'src/injected.go'):
+                file = self.target / name
+                file.write_bytes(b'changed')
+                with self.assertRaises(ValueError):
+                    self.prepare(self.work)
+                file.unlink()
+                if name != 'src/injected.go':
+                    file.write_bytes(name.encode())
+            (self.work / core.read_lock()['go_toolchain_asset']).write_bytes(b'changed')
+            with self.assertRaises(ValueError):
+                self.prepare(self.work)
+            execute.assert_not_called()
+
+    def test_upgrade(self):
+        update = runpy.run_path(str(self.scripts / 'update-toolchain.py'))['update']
+        tag = 'v999.1.2'
+        manifest = dict(schema=1, version=tag, goVersion='go1.99.1', goCommit='b'*40, sourceCommit='c'*40,
+                        asset=core.read_lock()['go_toolchain_asset'], target='openharmony/arm64', sha256=self.digest)
+        old = core.toolchain_identity()
+        with self.assertRaises(ValueError):
+            update(manifest, tag, 'a'*64, True)
+        update(manifest, tag, self.digest, True)
+        self.assertNotEqual(old, core.toolchain_identity())
+        self.assertEqual(core.load_profile()['go_version'], 'go1.99.1')
+        self.assertNotIn(b'\r', core.MANIFEST.read_bytes() + core.LOCK.read_bytes())
+        with self.assertRaises(ValueError):
+            update(dict(manifest, goCommit='d'*40), tag, self.digest, True)
+
+    def test_clean_notice_generation(self):
+        output = self.root / 'dist/third_party_licenses'
+        output.mkdir(parents=True)
+        (output / 'stale').touch()
+        (self.target / 'LICENSE').write_bytes(b'notice')
+        script = self.scripts / 'collect-third-party.py'
+        argv = [str(script), '--binary', 'fixture', '--go-binary', 'go', '--module-cache', str(self.work),
+                '--go-source', str(self.target), '--libtailscale-source', str(self.target), '--output', str(output)]
+        with patch('sys.argv', argv), patch('subprocess.check_output', return_value=''):
+            runpy.run_path(str(script))['main']()
+        self.assertEqual({p.relative_to(output).as_posix() for p in output.rglob('*') if p.is_file()},
+                         {'index.json', 'golang__go/LICENSE', 'tailscale__libtailscale/LICENSE'})
+
+    def test_package(self):
+        dist = self.root / 'dist'
+        licenses = dist / 'third_party_licenses'
+        licenses.mkdir(parents=True)
+        for name in ('LICENSE', 'THIRD_PARTY_NOTICES.md', 'AUTHORS'):
+            (self.root / name).write_bytes((self.scripts.parent / name).read_bytes())
+        identity = core.compute_build_id(self.root)
+        (dist / 'core-build-id.txt').write_text(identity)
+        profile = core.load_profile()
+        deps = {'tailscale.com': profile['tailscale_module'], profile['wireguard_module']: profile['wireguard_version']}
+        modules = []
+        for module, version in {**deps, 'golang/go': profile['go_version'],
+                                'tailscale/libtailscale': profile['libtailscale_commit']}.items():
+            name = module.replace('/', '__') + '/LICENSE'
+            path = licenses / name
+            path.parent.mkdir()
+            path.write_bytes((self.root / 'LICENSE').read_bytes())
+            modules.append(dict(module=module, version=version,
+                                notices=[dict(file=name, sha256=core.sha256(path.read_bytes()))]))
+        index = licenses / 'index.json'
+        index.write_text(json.dumps(dict(schema=1, modules=modules)))
+        # Cross-link real AArch64 function symbols, with a compact inline Go buildinfo fixture.
+        header = (self.scripts / 'abi-v1.txt').read_bytes()
+        metadata = ('tok'.ljust(16) + ''.join(f'dep\t{k}\t{v}\th1:test\n' for k,v in deps.items()) +
+                    'build\tGOOS=openharmony\nbuild\tGOARCH=arm64\nbuild\t-buildmode=c-shared\n' + 'end'.ljust(16)).encode()
+        version = profile['go_version'].encode()
+        info = (b'\xff Go buildinf:\x08\x02'.ljust(32, b'\0') + bytes([len(version)]) + version +
+                bytes([128 | (len(metadata) & 127), len(metadata) >> 7]) + metadata + identity.encode())
+        functions = re.findall(rb'^extern .*? (\w+)\(', header, re.M)
+        source = ''.join('void ' + name.decode() + '(void) {}\n' for name in functions)
+        source += 'const unsigned char metadata[] = {' + ','.join(map(str, info)) + '};'
+        clang = 'clang' if os.name != 'nt' else str(Path(os.environ['DEVECO_CLI_CLT_PATH']) /
+            'sdk/default/openharmony/native/llvm/bin/clang.exe')
+        lib = dist / 'libvpncore.so'
+        target = 'aarch64-linux-ohos' if os.name == 'nt' else 'aarch64-linux-gnu'
+        subprocess.run([clang, '--target=' + target, '-nostdlib', '-shared', '-fuse-ld=lld',
+                        '-x', 'c', '-', '-o', str(lib)], input=source.encode(), check=True)
+        binary = lib.read_bytes()
+        def artifacts(h, so):
+            (dist / 'libvpncore.h').write_bytes(h)
+            lib.write_bytes(so)
+            sums = {'libvpncore.h': core.sha256(h), 'libvpncore.so': core.sha256(so)}
+            (dist / 'SHA256SUMS.json').write_text(json.dumps(sums))
+        artifacts(header, binary)
+        package = runpy.run_path(str(self.scripts / 'package-core.py'))
+        with patch('subprocess.check_output', return_value='d'*40):
+            package['main']()
+        with tarfile.open(dist / package['ASSET']) as archive:
+            self.assertEqual(archive.extractfile('core-profile.json').read(), core.MANIFEST.read_bytes())
+            self.assertEqual(archive.extractfile('upstream.lock').read(), core.LOCK.read_bytes())
+            self.assertEqual(json.load(archive.extractfile('core-manifest.json'))['buildId'], identity)
+            self.assertTrue({'libvpncore.h', 'libvpncore.so', 'third_party_licenses/index.json'} <= set(archive.getnames()))
+        for h, so, error in [(header.replace(b'int TsnetAccept', b'void TsnetAccept'), binary, 'ABI v1 header'),
+                             (header, binary.replace(b'TsnetAccept\0', b'TsnetReject\0'), 'missing ABI exports'),
+                             (header, identity.encode(), 'AArch64'),
+                             (header, binary.replace(b'GOARCH=arm64', b'GOARCH=amd64'), 'wrong Go target')]:
+            artifacts(h, so)
+            with self.assertRaisesRegex(ValueError, error):
+                package['main']()
+        artifacts(header, binary)
+        stale = licenses / 'old/LICENSE'
+        stale.parent.mkdir()
+        stale.write_bytes(b'old')
+        with self.assertRaisesRegex(ValueError, 'unlisted license'):
+            package['main']()
+        stale.unlink()
+        path.write_bytes(b'tampered')
+        with self.assertRaisesRegex(ValueError, 'license digest'):
+            package['main']()
+        index.write_text(json.dumps(dict(schema=1, modules=modules[:-1])))
+        with self.assertRaisesRegex(ValueError, 'license inventory'):
+            package['main']()
+
+
+if __name__ == '__main__':
+    unittest.main()

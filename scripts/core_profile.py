@@ -11,6 +11,7 @@ import re
 import stat
 import subprocess
 import sys
+import tarfile
 
 PROJECT = Path(__file__).resolve().parents[1]
 MANIFEST = PROJECT / "patches/core-go1274.json"
@@ -23,10 +24,21 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+LOCK = PROJECT / 'libtailscale/upstream.lock'
+
+
+def read_lock():
+    return dict(line.split('=', 1) for line in LOCK.read_text().splitlines() if '=' in line)
+
+
 def load_profile():
     """固定 profile 由仓库清单决定，不能根据本机版本自动降级。"""
-    profile = json.loads(MANIFEST.read_bytes())
-    if profile.get("schema") != 1 or profile.get("profile") != "go1274-ts1064":
+    data = MANIFEST.read_bytes()
+    profile = json.loads(data)
+    lock = read_lock()
+    if (profile.get('schema') != 1 or not profile.get('profile') or
+            profile['profile'] != lock['ohos_go_profile'] or sha256(data) != lock['core_profile_sha256'] or
+            profile['go_version'] != 'go' + lock['go_version'] or profile['go_version'] != lock['upstream_go_tag']):
         raise ValueError("unsupported core profile")
     return profile
 
@@ -34,9 +46,18 @@ def load_profile():
 def toolchain_identity():
     """Go 身份只依赖 Go 源和平台补丁，不随协议清单改变。"""
     profile = load_profile()
-    inputs = {"go_version": profile["go_version"], "go_commit": profile["go_commit"],
-              "sources": {key: profile["sources"][key] for key in ("pristine127", "bootstrap")},
-              "platform": profile["components"]["go"]}
+    lock = read_lock()
+    if (not re.fullmatch(r'v\d+\.\d+\.\d+', lock['go_toolchain_release']) or
+            lock['go_toolchain_repository'] != 'https://github.com/DreamistW/go-ohos-port' or
+            not re.fullmatch('[a-f0-9]{40}', lock['upstream_go_commit']) or
+            not re.fullmatch('[a-f0-9]{64}', lock['go_toolchain_sha256']) or
+            lock['go_toolchain_sha256'] == '0' * 64 or lock['go_toolchain_asset'] != 'go-ohos-linux-amd64.tar.gz'):
+        raise ValueError('go-ohos-port release archive SHA-256 is not locked')
+    inputs = {"go_version": profile["go_version"], "go_commit": lock["upstream_go_commit"],
+              "toolchain_repository": lock["go_toolchain_repository"],
+              "toolchain_release": lock["go_toolchain_release"],
+              "toolchain_asset": lock["go_toolchain_asset"],
+              "toolchain_sha256": lock["go_toolchain_sha256"]}
     return sha256(json.dumps(inputs, sort_keys=True).encode())
 
 
@@ -133,29 +154,60 @@ def verify_component(component, root, apply=False):
     return "applied"
 
 
-def toolchain_proof(root, record=False):
+def verify_archive(archive):
+    toolchain_identity()
+    with archive.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != read_lock()['go_toolchain_sha256']:
+            raise ValueError('go-ohos-port release archive digest mismatch')
+
+
+def verify_tree(root, archive):
+    """Compare the entire installation to trusted bytes before executing anything."""
+    verify_archive(archive)
+    files = set()
+    with tarfile.open(archive, 'r|gz') as source:
+        for member in source:
+            name = Path(member.name).relative_to('go')
+            if '..' in name.parts or not (member.isdir() or member.isfile()):
+                raise ValueError('unexpected toolchain archive member')
+            path = root / name
+            if path.is_symlink() or (member.isdir() and not path.is_dir()) or (member.isfile() and not path.is_file()):
+                raise ValueError('invalid toolchain path: ' + str(name))
+            if member.isfile():
+                with path.open('rb') as local, source.extractfile(member) as expected:
+                    if local.read() != expected.read():
+                        raise ValueError('toolchain archive mismatch: ' + str(name))
+                files.add(name)
+    for path in root.rglob('*'):
+        if path.is_symlink() or (not path.is_dir() and path.relative_to(root) not in files):
+            raise ValueError('unexpected toolchain file: ' + str(path))
+
+
+def toolchain_proof(root):
     """源码、profile 与真正运行的 host 编译工具必须共同匹配。"""
-    verify_component("go", root)
-    proof_path = root / ".homoxnet-toolchain-proof.json"
+    work = root.parent
+    if root.name != 'target' or (work / '.homoxnet-isolated-toolchain').read_text().strip() != toolchain_identity():
+        raise ValueError('wrong isolated toolchain identity')
+    verify_tree(root, work / read_lock()['go_toolchain_asset'])
     actual = {"go_profile_sha256": toolchain_identity(), "tools": {}}
     for name in TOOLS:
         actual["tools"][name] = sha256(target_path(root, name).read_bytes())
-    env = dict(os.environ, GOROOT=str(root), GOTOOLCHAIN="local", GOENV="off")
+    env = dict(os.environ, GOROOT=str(root), GOTOOLCHAIN="local", GOENV="off", GOFLAGS='', GOWORK='off')
     version = subprocess.check_output([str(root / "bin/go"), "env", "GOVERSION"], text=True, env=env).strip()
     if version != load_profile()["go_version"]:
         raise ValueError("unexpected actual Go version")
-    if record:
-        proof_path.write_text(json.dumps(actual, sort_keys=True, indent=2) + "\n")
-    elif not proof_path.is_file() or json.loads(proof_path.read_bytes()) != actual:
-        raise ValueError("missing or stale host toolchain proof; rebuild the isolated toolchain")
+    targets = subprocess.check_output([str(root / "bin/go"), "tool", "dist", "list"],
+                                      text=True, env=env).splitlines()
+    if "openharmony/arm64" not in targets:
+        raise ValueError("toolchain does not support openharmony/arm64")
     return actual
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("apply", "verify", "verify-toolchain", "record-toolchain", "build-id"))
+    parser.add_argument("action", choices=("apply", "verify", "verify-toolchain", "build-id"))
     parser.add_argument("root", type=Path)
-    parser.add_argument("--component", choices=("go", "tailscale", "wireguard", "dependencies"))
+    parser.add_argument("--component", choices=("tailscale", "wireguard", "dependencies"))
     args = parser.parse_args()
     root = args.root.resolve(strict=True)
     if args.action == "build-id":
@@ -166,7 +218,7 @@ def main():
         state = verify_component(args.component, root, args.action == "apply")
         print(json.dumps({"component": args.component, "state": state}))
     else:
-        proof = toolchain_proof(root, args.action == "record-toolchain")
+        proof = toolchain_proof(root)
         print(json.dumps({"go_profile_sha256": proof["go_profile_sha256"], "host_tools": "verified"}))
 
 

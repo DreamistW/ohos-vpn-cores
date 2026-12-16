@@ -7,6 +7,8 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import shutil
+import tempfile
 
 
 def collect(destination, identity, source):
@@ -28,10 +30,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for argument in ('binary', 'go-binary', 'module-cache', 'go-source', 'libtailscale-source'):
         parser.add_argument('--' + argument, type=Path, required=True)
+    parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     core = Path(__file__).resolve().parents[1]
     profile = json.loads((core / 'patches/core-go1274.json').read_bytes())
-    output = core / 'third_party_licenses'
+    destination = args.output or core / 'third_party_licenses'
+    if destination.is_symlink() or destination.name != 'third_party_licenses':
+        raise ValueError('unsafe notice destination')
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        output = Path(tmp) / 'notices'
+        generate(args, profile, output)
+        if destination.exists():
+            destination.rename(Path(tmp) / 'previous')
+        output.rename(destination)
+
+
+def generate(args, profile, output):
     modules = []
     metadata = subprocess.check_output([str(args.go_binary), 'version', '-m', str(args.binary)], text=True)
     for line in metadata.splitlines():

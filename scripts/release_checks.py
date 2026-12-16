@@ -1,0 +1,109 @@
+"""Release ABI, linked module and notice checks shared with the consumer contract."""
+import hashlib
+import json
+import re
+import struct
+
+LIB, HEADER = 'libvpncore.so', 'libvpncore.h'
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, 'duplicate key: ' + key)
+        result[key] = value
+    return result
+
+
+def parse(data):
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def check_abi(data, header):
+    """核对 ABI v1 的完整声明和 AArch64 动态符号表，不能用字符串命中替代导出。"""
+    declarations = sorted(re.findall(rb'^extern .*? (?:Go|Tsnet)\w+\(.*?\);', header, re.M))
+    require(digest(b'\n'.join(declarations)) == 'fa74a4926cd98d6f9e092ed5a89b99958edc9342511900471089155582dda839'
+            and b'typedef void (*ohos_product_callback)(uint64_t token);' in header
+            and b'typedef uint64_t (*go_probe_callback)(uint64_t, uint64_t);' in header, 'unexpected ABI v1 header')
+    require(data[:7] == b'\x7fELF\x02\x01\x01' and data[16:20] == b'\x03\0\xb7\0', 'expected AArch64 shared ELF')
+    offset, = struct.unpack_from('<Q', data, 40)
+    size, count = struct.unpack_from('<HH', data, 58)
+    require(size == 64 and offset + count * size <= len(data), 'invalid ELF sections')
+    sections = [struct.unpack_from('<IIQQQQIIQQ', data, offset + i * size) for i in range(count)]
+    symbols, = [s for s in sections if s[1] == 11]
+    strings = sections[symbols[6]]
+    require(strings[1] == 3 and symbols[9] == 24 and symbols[5] % 24 == 0
+            and all(s[4] + s[5] <= len(data) for s in (strings, symbols)), 'invalid dynsym')
+    names = data[strings[4]:strings[4]+strings[5]]
+    exports = set()
+    for pos in range(symbols[4], symbols[4]+symbols[5], 24):
+        index, info, visibility, section = struct.unpack_from('<IBBH', data, pos)
+        if info == 0x12 and visibility & 3 == 0 and 0 < section < count and sections[section][2] & 4:
+            exports.add(names[index:names.index(b'\0', index)])
+    required = {line.split(b'(')[0].split()[-1] for line in declarations}
+    require(required <= exports, 'missing ABI exports: ' + str(required - exports))
+
+
+def check_files(files, build_id, profile):
+    """本地 dist 与 Release 共用二进制、依赖和 ABI 校验。"""
+    sums = parse(files['SHA256SUMS.json'])
+    require({LIB, HEADER} <= sums.keys() <= files.keys() - {'SHA256SUMS.json'}, 'invalid checksum inventory')
+    for name, expected in sums.items():
+        require(digest(files[name]) == expected, 'checksum mismatch: ' + name)
+    data = files[LIB]
+    require(files['core-build-id.txt'].decode().rstrip('\r\n') == build_id and build_id.encode() in data,
+            'build identity mismatch')
+    check_abi(data, files[HEADER])
+    info = data.index(b'\xff Go buildinf:\x08\x02') + 32
+    version = profile['go_version'].encode()
+    require(data[info:info+1+len(version)] == bytes([len(version)]) + version, 'Go version mismatch')
+    # Go 1.27 的内联 buildinfo 使用 uvarint 长度；ELF 其他段可能另存相同模块列表。
+    pos = info + 1 + len(version)
+    length = 0
+    for shift in range(0, 28, 7):
+        byte = data[pos]
+        pos += 1
+        length |= (byte & 127) << shift
+        if byte < 128:
+            break
+    require(32 < length <= 1 << 20 and pos + length <= len(data), 'invalid Go buildinfo')
+    metadata = data[pos+16:pos+length-16]
+    require(all(b'build\t' + option + b'\n' in metadata for option in
+                (b'GOOS=openharmony', b'GOARCH=arm64', b'-buildmode=c-shared')), 'wrong Go target')
+    modules = unique((k.decode(), v.decode()) for k, v in re.findall(rb'(?m)^dep\t([^\t\r\n]+)\t([^\t\r\n]+)', metadata))
+    for name, version in {'tailscale.com': profile['tailscale_module'],
+                          profile['wireguard_module']: profile['wireguard_version']}.items():
+        require(modules.get(name) == version, 'unexpected module: ' + name)
+    for name, version in modules.items():
+        require(profile['modules'].get(name, version) == version, 'dependency mismatch: ' + name)
+    return modules
+
+
+def check_notices(files, profile, modules):
+    """许可索引必须覆盖实际链接模块，所有许可文本逐文件核对。"""
+    root = 'third_party_licenses/'
+    require(root + 'index.json' in files, 'missing notice index')
+    index = parse(files[root + 'index.json'])
+    expected = {**modules, 'golang/go': profile['go_version'], 'tailscale/libtailscale': profile['libtailscale_commit']}
+    require(index['schema'] == 1 and unique((m['module'], m['version']) for m in index['modules']) == expected,
+            'license inventory mismatch')
+    seen = {root + 'index.json'}
+    for module in index['modules']:
+        prefix = module['module'].replace('/', '__') + '/'
+        require(any(n['file'].upper().startswith((prefix.upper() + 'LICENSE', prefix.upper() + 'COPYING'))
+                    for n in module['notices']), 'missing license')
+        for notice in module['notices']:
+            name = root + notice['file']
+            require(notice['file'].startswith(prefix) and name not in seen and name in files and digest(files[name]) == notice['sha256'],
+                    'license digest mismatch')
+            seen.add(name)
+    require(seen == {n for n in files if n.startswith(root)}, 'unlisted license file')

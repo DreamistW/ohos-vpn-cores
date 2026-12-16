@@ -1,14 +1,15 @@
+VERSION text eol=lf
+scripts/abi-v1.txt text eol=lf
 scripts/*.py text eol=lf
 scripts/*.sh text eol=lf
 patches/*.json text eol=lf
 patches/*.patch text eol=lf -whitespace
 go/*.go text eol=lf
-go/go.mod text eol=crlf
-go/main.go text eol=crlf
+go/go.mod text eol=lf
 libtailscale/*.go text eol=lf
 libtailscale/upstream.lock text eol=lf
 libwireguard/*.go text eol=lf
-libwireguard/main.go text eol=crlf
+libtailnetmux/*.go text eol=lf
 
 # Preserve original notice bytes for SHA-256 verification on every host.
 third_party_licenses/** -text

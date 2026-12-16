@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Update the compatible profile and lock from a go-ohos-port release."""
+import argparse
+import json
+import re
+import urllib.request
+
+from core_profile import LOCK, MANIFEST, PROJECT, read_lock, sha256
+
+REPO = 'DreamistW/go-ohos-port'
+ASSET = 'go-ohos-linux-amd64.tar.gz'
+
+
+def semver(tag):
+    if not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
+        raise ValueError('invalid release tag')
+    return tuple(map(int, tag[1:].split('.')))
+
+
+def update(manifest, tag, archive_digest, bump):
+    lock = read_lock()
+    go = manifest['goVersion'].removeprefix('go')
+    if (manifest['schema'] != 1 or manifest['version'] != tag or
+            manifest['asset'] != ASSET or manifest['target'] != 'openharmony/arm64' or
+            not re.fullmatch(r'1\.\d+\.\d+', go) or not re.fullmatch('[a-f0-9]{64}', archive_digest) or
+            archive_digest == '0' * 64 or manifest['sha256'] != archive_digest or
+            not all(re.fullmatch('[a-f0-9]{40}', manifest[k]) for k in ('goCommit', 'sourceCommit'))):
+        raise ValueError('invalid release manifest or asset digest')
+    current = semver(lock['go_toolchain_release'])
+    if semver(tag) < current:
+        raise ValueError('refusing toolchain downgrade')
+    if semver(tag) == current:
+        if (lock['go_version'] != go or lock['upstream_go_commit'] != manifest['goCommit'] or
+                lock['go_toolchain_sha256'] not in ('', archive_digest)):
+            raise ValueError('same release changed identity')
+        if lock['go_toolchain_sha256']:
+            return
+    profile = json.loads(MANIFEST.read_bytes())
+    name = 'go%s-port-v%s-ts%s' % tuple(s.replace('.', '') for s in (go, tag[1:], profile['tailscale_module'][1:]))
+    profile.update(go_version='go' + go, profile=name)
+    data = (json.dumps(profile, indent=2, sort_keys=True) + '\n').encode()
+    lock.update(upstream_go_tag='go' + go, upstream_go_commit=manifest['goCommit'], go_version=go,
+                go_toolchain_release=tag, go_toolchain_asset=ASSET, go_toolchain_sha256=archive_digest,
+                ohos_go_profile=name, core_profile_sha256=sha256(data))
+    MANIFEST.write_bytes(data)
+    LOCK.write_bytes(''.join(f'{k}={v}\n' for k, v in lock.items()).encode())
+    module = PROJECT / 'go/go.mod'
+    module.write_bytes(re.sub(r'(?m)^go [\d.]+$', 'go ' + go, module.read_text()).encode())
+    if bump:
+        version = PROJECT / 'VERSION'
+        major, minor, patch = semver(version.read_text().strip())
+        version.write_bytes(f'v{major}.{minor}.{patch+1}\n'.encode())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tag')
+    parser.add_argument('--bump', action='store_true')
+    args = parser.parse_args()
+    endpoint = 'tags/' + args.tag if args.tag else 'latest'
+    with urllib.request.urlopen(f'https://api.github.com/repos/{REPO}/releases/{endpoint}', timeout=60) as response:
+        release = json.load(response)
+    tag = release['tag_name']
+    if not args.tag and semver(tag) <= semver(read_lock()['go_toolchain_release']):
+        return
+    if release['draft'] or release['prerelease'] or (args.tag and tag != args.tag):
+        raise ValueError('unexpected release')
+    assets = {a['name']: a for a in release['assets']}
+    asset = assets['toolchain-manifest.json']
+    request = urllib.request.Request(asset['url'], headers={'Accept': 'application/octet-stream'})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        raw = response.read()
+    if 'sha256:' + sha256(raw) != asset['digest']:
+        raise ValueError('release manifest digest mismatch')
+    manifest = json.loads(raw)
+    update(manifest, tag, assets[ASSET]['digest'].removeprefix('sha256:'), args.bump)
+
+
+if __name__ == '__main__':
+    main()

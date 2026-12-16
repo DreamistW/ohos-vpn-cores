@@ -1,12 +1,85 @@
-name: Public source checks
-on: [push, pull_request, workflow_dispatch]
+name: Build VPN cores
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  source:
-    runs-on: ubuntu-latest
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    outputs:
+      release: ${{ steps.version.outputs.release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          version=$(cat VERSION)
+          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_TYPE == tag ]]; then
+            test "$version" = "$GITHUB_REF_NAME"
+            echo "release=$version" >> "$GITHUB_OUTPUT"
+          elif [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/heads/main ]] &&
+               git cat-file -e "$BEFORE:VERSION" 2>/dev/null &&
+               ! git diff --quiet "$BEFORE" HEAD -- VERSION; then
+            echo "release=$version" >> "$GITHUB_OUTPUT"
+          fi
       - run: python3 scripts/audit-public.py
+      - run: python3 scripts/test-core-profile.py && python3 scripts/test-assemble-core.py && python3 scripts/test-release.py
       - run: python3 -m py_compile scripts/*.py examples/harmonyos/install.py
       - run: for file in scripts/*.sh; do bash -n "$file"; done
+      - run: |
+          bash scripts/fetch-native-sdk.sh "$RUNNER_TEMP/sdk" &
+          sdk=$!
+          python3 scripts/prepare-ohos-go-toolchain.py --work-root "$RUNNER_TEMP/toolchain"
+          python3 scripts/prepare-libtailscale-source.py --work-root "$RUNNER_TEMP/upstream"
+          wait "$sdk"
+      - name: Build, link API 26 consumer and package
+        env:
+          OHOS_GO_ROOT: ${{ runner.temp }}/toolchain/target
+          OHOS_SDK_NATIVE: ${{ runner.temp }}/sdk/native
+        run: |
+          bash scripts/build-core-ohos.sh "$RUNNER_TEMP/upstream/source"
+          python3 scripts/package-core.py
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: vpn-cores
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            dist/ohos-vpn-cores-arm64-v8a.tar.gz
+            dist/core-manifest.json
+            dist/SHA256SUMS.txt
+  release:
+    needs: build
+    if: needs.build.outputs.release != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: release-${{ needs.build.outputs.release }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: vpn-cores
+      - env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.release }}
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          test "$(jq -r .sourceCommit core-manifest.json)" = "$GITHUB_SHA"
+          test "$(jq -r .version core-manifest.json)" = "$VERSION"
+          if [[ $GITHUB_REF_TYPE != tag ]]; then
+            gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA" ||
+              test "$(gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --jq .object.sha)" = "$GITHUB_SHA"
+          fi
+          gh release create "$VERSION" --verify-tag --generate-notes --title "VPN cores $VERSION" \
+            ohos-vpn-cores-arm64-v8a.tar.gz core-manifest.json SHA256SUMS.txt

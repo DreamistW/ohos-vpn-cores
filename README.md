@@ -4,7 +4,7 @@ OpenHarmony / HarmonyOS arm64 的 Tailscale 与标准 WireGuard 适配。两个�
 
 ## 构建核心
 
-需要 Linux x86-64、Python 3、GNU patch、C 编译器与 OpenHarmony API 26 Native SDK。`DEVECO_CLI_CLT_PATH` 必须指向已安装的 CLT 根目录。脚本不会下载或重新分发 SDK。源码及版本由 `libtailscale/upstream.lock`、`patches/core-go1274.json` 锁定。
+需要 Linux x86-64、Python 3.12+、GNU patch、binutils 和 OpenHarmony API 26 Native SDK。可设置 `DEVECO_CLI_CLT_PATH` 指向 CLT 根目录，或用 `bash scripts/fetch-native-sdk.sh "$SDK_WORK"` 下载并校验公开 SDK 后设置 `OHOS_SDK_NATIVE="$SDK_WORK/native"`。发行包不含 SDK。VPN 核心消费 `libtailscale/upstream.lock` 固定的 `go-ohos-port` Release 工具链；Go 源码、平台补丁和工具链构建只在 `go-ohos-port` 维护。`patches/core-go1274.json` 是兼容路径，实际版本由清单和锁共同确定。
 
 ```bash
 git clone git@github.com:DreamistW/ohos-vpn-cores.git
@@ -15,9 +15,17 @@ python3 scripts/prepare-libtailscale-source.py --work-root "$CORE_SOURCE_WORK"
 export OHOS_GO_ROOT="$TOOLCHAIN_WORK/target"
 export DEVECO_CLI_CLT_PATH="$VERIFIED_CLT_ROOT"
 bash scripts/build-core-ohos.sh "$CORE_SOURCE_WORK/source"
+python3 scripts/package-core.py
 ```
 
 `dist/` 输出 `libvpncore.so`、`libvpncore.h`、`core-build-id.txt` 和 `SHA256SUMS.json`，必须成套使用。输出与缓存不提交 Git。核心不依赖任何产品工程目录或私有构建机；完整版本图由锁定的 libtailscale module 提供。
+
+## 工具链更新与发布
+
+- 首次锁定运行 `python3 scripts/update-toolchain.py --tag v0.2.0`，核对 GitHub Release 资产摘要与 `toolchain-manifest.json`。后续 `python3 scripts/update-toolchain.py --bump` 检查最新稳定版，并在升级时递增 `VERSION` 的补丁号。锁中 `go_version` 不带 `go`，profile 和核心 manifest 使用 `go` 前缀。依赖补丁中的 `go` 指令是模块最低版本。
+- 完整保留工具链工作目录。`python3 scripts/prepare-ohos-go-toolchain.py --work-root "$TOOLCHAIN_WORK" --verify-only` 只校验。安装树、归档或身份不匹配时使用新目录；不会从本地文件重建信任记录。
+- GitHub Actions 每日 03:17 UTC 检查上游，创建升级分支、显式触发该分支构建并打开 PR。仓库需允许 Actions 创建 PR。合并前检查 `Build VPN cores`，合并到 `main` 后 `VERSION` 变化触发重新构建、打标签及发布。首次发布推送与 `VERSION` 一致的 `v0.1.0` 标签。
+- 下载 `ohos-vpn-cores-arm64-v8a.tar.gz`，先用同版 `SHA256SUMS.txt` 执行 `sha256sum -c SHA256SUMS.txt`。归档根含库、头文件、构建 ID、摘要、原始 profile、锁、`core-manifest.json` 与许可。CI 从实际 ELF 重新收集依赖许可，并用 API 26 Clang 链接同时引用两种协议的 C 消费库。
 
 ## WireGuard C ABI 调用示例
 
