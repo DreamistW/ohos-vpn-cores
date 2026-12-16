@@ -1366,6 +1366,7 @@ type ohosProductStatus struct {
 }
 
 type ohosStatusCache struct {
+	cancelWatch          context.CancelFunc
 	mu                   sync.RWMutex
 	owner                *server
 	snapshot             ohosStatusSnapshot
@@ -1465,26 +1466,40 @@ func refreshOHOSStatusCache(ctx context.Context, s *server, cache *ohosStatusCac
 	return nil
 }
 
-func watchOHOSStatus(sd C.int, s *server, cache *ohosStatusCache) {
-	lc, err := s.s.LocalClient()
-	if err != nil {
-		s.s.Logf("ohos status watch: local client: %v", err)
-		return
+// TsnetCloseOHOS 先终止该实例的 LocalAPI 长连接，避免关闭时等待自己的状态订阅。
+//
+//export TsnetCloseOHOS
+func TsnetCloseOHOS(sd C.int) C.int {
+	ohosStatusCaches.Lock()
+	cache := ohosStatusCaches.byDescriptor[sd]
+	ohosStatusCaches.Unlock()
+	if cache != nil {
+		cache.cancelWatch()
 	}
-	watcher, err := lc.WatchIPNBus(context.Background(),
-		ipn.NotifyInitialStatus|ipn.NotifyPeerChanges|ipn.NotifyPeerPatches)
-	if err != nil {
-		s.s.Logf("ohos status watch: subscribe: %v", err)
-		return
-	}
-	defer watcher.Close()
+	return TsnetClose(sd)
+}
+
+func watchOHOSStatus(ctx context.Context, sd C.int, s *server, cache *ohosStatusCache) {
 	defer func() {
+		cache.cancelWatch()
 		ohosStatusCaches.Lock()
 		if ohosStatusCaches.byDescriptor[sd] == cache {
 			delete(ohosStatusCaches.byDescriptor, sd)
 		}
 		ohosStatusCaches.Unlock()
 	}()
+	lc, err := s.s.LocalClient()
+	if err != nil {
+		s.s.Logf("ohos status watch: local client: %v", err)
+		return
+	}
+	watcher, err := lc.WatchIPNBus(ctx,
+		ipn.NotifyInitialStatus|ipn.NotifyPeerChanges|ipn.NotifyPeerPatches)
+	if err != nil {
+		s.s.Logf("ohos status watch: subscribe: %v", err)
+		return
+	}
+	defer watcher.Close()
 	for {
 		notify, err := watcher.Next()
 		if err != nil {
@@ -1512,7 +1527,7 @@ func watchOHOSStatus(sd C.int, s *server, cache *ohosStatusCache) {
 		refresh := notify.SelfChange != nil || notify.State != nil || notify.Prefs != nil ||
 			len(notify.PeersChanged) > 0 || len(notify.PeersRemoved) > 0 || len(notify.UserProfiles) > 0
 		if refresh {
-			if err := refreshOHOSStatusCache(context.Background(), s, cache); err != nil {
+			if err := refreshOHOSStatusCache(ctx, s, cache); err != nil {
 				s.s.Logf("ohos status watch: refresh: %v", err)
 			}
 		}
@@ -1537,8 +1552,10 @@ func getOHOSStatusSnapshot(sd C.int, s *server) (ohosStatusSnapshot, error) {
 			ohosStatusCaches.Unlock()
 			return ohosStatusSnapshot{}, err
 		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cache.cancelWatch = cancel
 		ohosStatusCaches.byDescriptor[sd] = cache
-		go watchOHOSStatus(sd, s, cache)
+		go watchOHOSStatus(ctx, sd, s, cache)
 	}
 	ohosStatusCaches.Unlock()
 	cache.mu.RLock()
