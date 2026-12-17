@@ -3,16 +3,16 @@
     "dependencies": {
       "files": {
         "go.mod": {
-          "after": "a4093eeff0e2ff2f8d06fed1182faaf76748c6ee8deaf9ba154dcf18081bdb8e",
+          "after": "d5b74f2e1cd9aecb38c3acebfb5eadce8fd963c9bd37a06e610b858e6dc2ec72",
           "before": "71b27d3e43394c4722730e1e08a23afff48a691eb1ebec5552dcb7c60bff13d9"
         },
         "go.sum": {
-          "after": "c4dacf531619a0b61800a04c22370f5d3a6d09a4c5a13c9b8fca5fb0ac9adca3",
+          "after": "8632998a16c39881d1b9d8b7d69ed9008ddffe347b40db17d2795dd25bc31c29",
           "before": "5bd4b5552ddc90f28560bcf155b9384683bfe2df2c60667d831a612794ebc85a"
         }
       },
       "patch": "libtailscale-ac7ed43-go1274-dependencies.patch",
-      "patch_sha256": "64d6a9e018a80ac738fc03c89d70d99b888ff0c0779105044c6abb196ecfed52"
+      "patch_sha256": "6ded2b9516f9100075f2ca5d9d48fe2960a59a1a1776b0cdf5dbab2820fabe41"
     },
     "tailscale": {
       "files": {
@@ -101,7 +101,7 @@
           "before": "dbd7a0fe3e0408568df474676185ff29426f681c9da318ed4d17f89f4f46a285"
         }
       },
-      "patch": "tailscale-v1.106.6-ohos-platform.patch",
+      "patch": "tailscale-v1.106.7-ohos-platform.patch",
       "patch_sha256": "2f269962411777abe0aa71b6ffaca0dd86f26133d4213e4bf9f8b4fc62257241"
     },
     "wireguard": {
@@ -111,7 +111,7 @@
           "before": null
         }
       },
-      "patch": "wireguard-go-034eef2a67dc-ohos-tun.patch",
+      "patch": "wireguard-go-037db92a21ff-ohos-tun.patch",
       "patch_sha256": "37ea1f7f759737f8e1ca0c926c999469a7f0b93d636d4176415f7542f8867582"
     }
   },
@@ -196,7 +196,7 @@
     "github.com/tailscale/peercred": "v0.0.0-20250107143737-35a0c7bd7edc",
     "github.com/tailscale/web-client-prebuilt": "v0.0.0-20260917222731-e0ed2d0d0fea",
     "github.com/tailscale/wf": "v0.0.0-20240214030419-6fbb0a674ee6",
-    "github.com/tailscale/wireguard-go": "v0.0.0-20261215201447-034eef2a67dc",
+    "github.com/tailscale/wireguard-go": "v0.0.0-20261216212208-037db92a21ff",
     "github.com/tailscale/xnet": "v0.0.0-20240729143630-8497ac4dab2e",
     "github.com/u-root/u-root": "v0.16.0",
     "github.com/u-root/uio": "v0.0.0-20240224005618-d2acac8f3701",
@@ -220,12 +220,12 @@
     "golang.zx2c4.com/wireguard/windows": "v1.0.1",
     "gvisor.dev/gvisor": "v0.0.0-20261117040555-0303b2605d5e",
     "honnef.co/go/tools": "v0.8.1",
-    "tailscale.com": "v1.106.6"
+    "tailscale.com": "v1.106.7"
   },
-  "profile": "go1275-port-ohos1-ts11066",
+  "profile": "go1275-port-ohos1-ts11067",
   "schema": 1,
-  "tailscale_module": "v1.106.6",
+  "tailscale_module": "v1.106.7",
   "wireguard_module": "github.com/tailscale/wireguard-go",
-  "wireguard_sum": "h1:CvO2w1UFJjy79VSt9Ki4fDWcMMyuSdz3a3dGs4eGF30=",
-  "wireguard_version": "v0.0.0-20261215201447-034eef2a67dc"
+  "wireguard_sum": "h1:+anyvVfRPTArszbDCPqMzqX1zQXenPJ8uCX4Pw05qJI=",
+  "wireguard_version": "v0.0.0-20261216212208-037db92a21ff"
 }
