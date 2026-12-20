@@ -28,11 +28,14 @@ export GOCACHE="$CORE_CACHE/build" GOMODCACHE="$CORE_CACHE/modules"
 export GOPROXY="${GOPROXY:-https://proxy.golang.org}" GOSUMDB=sum.golang.org
 export LD_LIBRARY_PATH="$HOST_OVERLAY${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export CGO_CPPFLAGS="--target=aarch64-linux-ohos --sysroot=$SYSROOT -D__MUSL__"
-export CGO_CFLAGS="$CGO_CPPFLAGS" CGO_CXXFLAGS="$CGO_CPPFLAGS"
+# 显式设置会覆盖 Go 默认的 "-O2 -g"，因此 release 构建需自带优化与 NDEBUG。
+export CGO_CFLAGS="$CGO_CPPFLAGS -O2 -DNDEBUG"
+export CGO_CXXFLAGS="$CGO_CFLAGS"
 unset GOCACHEPROG GOFLAGS
 export GOWORK=off
 protocols=$(python3 "$PROJECT_ROOT/scripts/core_profile.py" protocols "$PROJECT_ROOT")
 read -r TS_VERSION WG_MODULE WG_VERSION WG_SUM <<< "$protocols"
-CORE_LDFLAGS="-X main.vpnCoreBuildID=$CORE_BUILD_ID"
+# release 构建剥离符号表与 DWARF，保留版本标记。
+CORE_LDFLAGS="-s -w -X main.vpnCoreBuildID=$CORE_BUILD_ID"
 CORE_LDFLAGS+=" -X tailscale.com/version.longStamp=${TS_VERSION#v} -X tailscale.com/version.shortStamp=${TS_VERSION#v}"
 CORE_LDFLAGS+=" -X main.vpnCoreWireGuardVersion=$WG_VERSION"
