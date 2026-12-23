@@ -14,7 +14,7 @@
  	"runtime"
  	"slices"
  	"strconv"
-@@ -677,13 +678,15 @@
+@@ -680,13 +681,15 @@
  			regen = true
  		}
  	}
@@ -31,7 +31,7 @@
  			c.health.SetHealthy(macOSScreenTime)
  		}
  		if err != nil {
-@@ -814,20 +817,22 @@
+@@ -820,20 +823,22 @@
  	url = strings.Replace(url, "http:", "https:", 1)
  
  	bodyData, err := encode(request)
@@ -55,7 +55,7 @@
  	// Handle 429 Too Many Requests with a specific error type that includes the retry-after duration.
  	if isRateLimitedResponse(res) {
  		rle := parseRateLimitError(res)
-@@ -1191,19 +1196,21 @@
+@@ -1197,19 +1202,21 @@
  			c.logf("map response long-poll timed out!")
  			cancel()
  			return
@@ -78,7 +78,7 @@
  	}
  	vlogf("netmap: Do = %v after %v", res.StatusCode, time.Since(t0).Round(time.Millisecond))
  	if res.StatusCode != 200 {
-@@ -2015,6 +2022,35 @@
+@@ -2021,6 +2028,35 @@
  	metricMapResponseMap        = clientmetric.NewCounter("controlclient_map_response_map")       // any non-keepalive map response
  	metricMapResponseMapDelta   = clientmetric.NewCounter("controlclient_map_response_map_delta") // 2nd+ non-keepalive map response
  
@@ -340,7 +340,7 @@
  	logf        logger.Logf             // general logging
  	keyLogf     logger.Logf             // for printing list of peers on change
  	statsLogf   logger.Logf             // for printing peers stats on change
-@@ -1560,12 +1562,13 @@
+@@ -1564,12 +1566,13 @@
  	cn := b.currentNode()
  	nm := cn.NetMap()
  	sb.MutateStatus(func(s *ipnstate.Status) {
@@ -354,7 +354,7 @@
  		}
  		s.Health = b.health.Strings()
  		s.HaveNodeKey = b.hasNodeKeyLocked()
-@@ -2139,12 +2142,13 @@
+@@ -2143,12 +2146,13 @@
  		// Snapshot the live peer set (last full netmap plus deltas) so the
  		// peer-change Notify below can report the peers this netmap drops.
  		if b.hasPeerChangeWatcherLocked() {
@@ -368,7 +368,7 @@
  	// Now complete the lock-free parts of what we started while locked.
  	if st.NetMap != nil {
  		if envknob.NoLogsNoSupport() && st.NetMap.HasCap(nodecap.DataPlaneAuditLogs) {
-@@ -7394,12 +7398,13 @@
+@@ -7476,12 +7480,13 @@
  // setControlClientLocked sets the control client to cc,
  // which may be nil.
  //
@@ -1031,7 +1031,7 @@
  	return d.getPeerDialer().DialContext(ctx, network, addr)
 --- a/tsnet/tsnet.go
 +++ b/tsnet/tsnet.go
-@@ -354,12 +354,28 @@
+@@ -367,12 +367,28 @@
  
  	// Tun, if non-nil, specifies a custom tun.Device to use for packet I/O.
  	//
@@ -1060,7 +1060,7 @@
  	sys                 *tsd.System
  	netstack            *netstack.Impl
  	netMon              *netmon.Monitor
-@@ -923,12 +939,14 @@
+@@ -958,12 +974,14 @@
  	// LookupIP handles names not resolved by the MagicDNS hook.
  	if buildfeatures.HasDNS {
  		s.dialer.SetUserDialResolver(s.userDialResolve)
@@ -1075,7 +1075,7 @@
  		Dialer:        s.dialer,
  		SetSubsystem:  sys.Set,
  		ControlKnobs:  sys.ControlKnobs(),
-@@ -948,29 +966,41 @@
+@@ -983,29 +1001,41 @@
  	if err != nil {
  		return fmt.Errorf("netstack.Create: %w", err)
  	}
@@ -1120,7 +1120,7 @@
  		// *gonet.TCPConn(nil) instead of a nil interface which trips up
  		// callers.
  		v4, v6 := s.TailscaleIPs()
-@@ -1026,12 +1056,14 @@
+@@ -1061,12 +1091,14 @@
  	closePool.addFunc(func() { s.lb.Shutdown() })
  	prefs := ipn.NewPrefs()
  	prefs.Hostname = s.hostname
@@ -1130,11 +1130,11 @@
 +	prefs.RouteAll = s.AcceptRoutes
 +	prefs.ExitNodeIP = s.ExitNodeIP
  	prefs.AdvertiseTags = s.AdvertiseTags
+ 	if s.Tailnet != "" {
+ 		prefs.Tailnet = "required:" + string(s.Tailnet)
+ 	}
  	authKey, err := s.resolveAuthKey()
  	if err != nil {
- 		return fmt.Errorf("error resolving auth key: %w", err)
- 	}
- 	err = lb.Start(ipn.Options{
 --- a/wgengine/userspace.go
 +++ b/wgengine/userspace.go
 @@ -176,12 +176,18 @@
