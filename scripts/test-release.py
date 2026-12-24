@@ -130,6 +130,22 @@ class ReleaseTest(unittest.TestCase):
                 self.prepare(self.work)
             execute.assert_not_called()
 
+    def test_toolchain_api_auth(self):
+        api_request = runpy.run_path(str(self.scripts / 'update-toolchain.py'))['api_request']
+        api = 'https://api.github.com/repos/DreamistW/go-ohos-port/releases/latest'
+        asset = 'https://api.github.com/repos/DreamistW/go-ohos-port/releases/assets/1'
+        with patch.dict(os.environ, {'GH_TOKEN': 'test-token'}, clear=True):
+            for url, accept in ((api, 'application/vnd.github+json'), (asset, 'application/octet-stream')):
+                request = api_request(url, accept)
+                headers = {k.lower(): v for k, v in request.header_items()}
+                self.assertEqual(headers.get('user-agent'), 'vpn-cores-update-toolchain')
+                self.assertEqual(headers.get('accept'), accept)
+                self.assertEqual(headers.get('authorization'), 'Bearer test-token')
+                self.assertNotIn('Authorization', request.headers)
+        with patch.dict(os.environ, {}, clear=True):
+            headers = {k.lower(): v for k, v in api_request(api).header_items()}
+            self.assertNotIn('authorization', headers)
+
     def test_upgrade(self):
         update = runpy.run_path(str(self.scripts / 'update-toolchain.py'))['update']
         tag = 'go1.99.1-ohos.1'

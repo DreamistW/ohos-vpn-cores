@@ -2,6 +2,7 @@
 """Update the compatible profile and lock from a go-ohos-port release."""
 import argparse
 import json
+import os
 import re
 import urllib.request
 
@@ -58,20 +59,29 @@ def update(manifest, tag, archive_digest, bump):
         version.write_bytes(f'v{major}.{minor}.{patch+1}\n'.encode())
 
 
+def api_request(url, accept='application/vnd.github+json'):
+    request = urllib.request.Request(url, headers={
+        'Accept': accept, 'User-Agent': 'vpn-cores-update-toolchain'})
+    if url.startswith('https://api.github.com/') and os.environ.get('GH_TOKEN'):
+        request.add_unredirected_header('Authorization', 'Bearer ' + os.environ['GH_TOKEN'])
+    return request
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tag')
     parser.add_argument('--bump', action='store_true')
     args = parser.parse_args()
     endpoint = 'tags/' + args.tag if args.tag else 'latest'
-    with urllib.request.urlopen(f'https://api.github.com/repos/{REPO}/releases/{endpoint}', timeout=60) as response:
+    request = api_request(f'https://api.github.com/repos/{REPO}/releases/{endpoint}')
+    with urllib.request.urlopen(request, timeout=60) as response:
         release = json.load(response)
     tag = release['tag_name']
     if release['draft'] or release['prerelease'] or (args.tag and tag != args.tag):
         raise ValueError('unexpected release')
     assets = {a['name']: a for a in release['assets']}
     asset = assets['toolchain-manifest.json']
-    request = urllib.request.Request(asset['url'], headers={'Accept': 'application/octet-stream'})
+    request = api_request(asset['url'], 'application/octet-stream')
     with urllib.request.urlopen(request, timeout=60) as response:
         raw = response.read()
     if 'sha256:' + sha256(raw) != asset['digest']:

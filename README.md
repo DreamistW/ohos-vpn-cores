@@ -23,7 +23,7 @@ python3 scripts/package-core.py
 
 ## 工具链更新与发布
 
-- `python3 scripts/update-toolchain.py --bump` 检查最新稳定版，核对 GitHub Release 资产摘要和 `toolchain-manifest.json`，仅在升级时递增 VPN `VERSION` 的补丁号。可加 `--tag go1.27.5-ohos.1` 指定工具链。锁中 `go_version` 不带 `go`，profile 和核心 manifest 使用 `go` 前缀。依赖补丁中的 `go` 指令是模块最低版本。
+- `python3 scripts/update-toolchain.py --bump` 检查最新稳定版，核对 GitHub Release 资产摘要和 `toolchain-manifest.json`，仅在升级时递增 VPN `VERSION` 的补丁号。可加 `--tag go1.27.5-ohos.1` 指定工具链。锁中 `go_version` 不带 `go`，profile 和核心 manifest 使用 `go` 前缀。依赖补丁中的 `go` 指令是模块最低版本。访问 GitHub API 时通过 `GH_TOKEN` 认证，避免匿名共享出口配额耗尽。
 - 完整保留工具链工作目录。`python3 scripts/prepare-ohos-go-toolchain.py --work-root "$TOOLCHAIN_WORK" --verify-only` 只校验。安装树、归档或身份不匹配时使用新目录；不会从本地文件重建信任记录。
 - 手动发布可推送与 `VERSION` 一致的新标签。每日自动升级由下面的工作流直接完成构建、打标签及发布。
 - 下载 `ohos-vpn-cores-arm64-v8a.tar.gz`，先用同版 `SHA256SUMS.txt` 执行 `sha256sum -c SHA256SUMS.txt`。归档根含库、头文件、构建 ID、摘要、原始 profile、锁、`core-manifest.json` 与许可。CI 从实际 ELF 重新收集依赖许可，并用 API 26 Clang 链接同时引用两种协议的 C 消费库。

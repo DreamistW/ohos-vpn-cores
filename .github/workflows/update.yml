@@ -46,6 +46,7 @@ jobs:
           persist-credentials: false
       - id: prepare
         env:
+          GH_TOKEN: ${{ github.token }}
           REQUESTED: ${{ inputs.component || 'all' }}
           OHOS_GO_ROOT: ${{ runner.temp }}/toolchain/target
         run: |
