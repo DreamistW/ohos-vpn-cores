@@ -29,23 +29,23 @@ python3 "$PROJECT_ROOT/scripts/core_profile.py" apply "$TAILSCALE_SOURCE" --comp
 python3 "$PROJECT_ROOT/scripts/core_profile.py" apply "$WIREGUARD_SOURCE" --component wireguard
 # 同一个 main package 汇合两协议与诊断 ABI，只链接一次 Go runtime。
 python3 "$PROJECT_ROOT/scripts/assemble-core.py" "$SOURCE"
-OUTPUT_DIR="$PROJECT_ROOT/dist"
+OUTPUT_DIR="$PROJECT_ROOT/dist/$CORE_TARGET_ABI"
 mkdir -p "$OUTPUT_DIR"
 export CGO_LDFLAGS="$CGO_CPPFLAGS -fuse-ld=$HOST_OVERLAY/ld.lld -Wl,-soname,libvpncore.so"
 "$GOROOT/bin/go" build -mod=readonly -trimpath -ldflags "$CORE_LDFLAGS" -buildmode=c-shared -o "$OUTPUT_DIR/libvpncore.so" .
 python3 "$PROJECT_ROOT/scripts/core_profile.py" verify "$SOURCE" --component dependencies
 cd "$OUTPUT_DIR"
-readelf -hW libvpncore.so | grep -E 'Machine:.*AArch64'
+readelf -hW libvpncore.so | grep -E "Machine:.*$CORE_READELF_MACHINE"
 readelf -hW libvpncore.so | grep -E 'Type:.*DYN'
 readelf -dW libvpncore.so | grep -F '(SONAME)' | grep -F '[libvpncore.so]'
-"$CC" --target=aarch64-linux-ohos --sysroot="$SYSROOT" -fuse-ld="$HOST_OVERLAY/ld.lld" \
-  -fPIC -shared -Werror -Wl,--no-undefined -I. -x c - -L. -lvpncore -o "$CORE_CACHE/consumer.so" <<'C'
+"$CC" --target="$CORE_CC_TARGET" --sysroot="$SYSROOT" -fuse-ld="$HOST_OVERLAY/ld.lld" \
+  -fPIC -shared -Werror -Wl,--no-undefined -I. -x c - -L. -lvpncore -o "$CORE_CACHE/consumer-$CORE_TARGET_ABI.so" <<'C'
 #include "libvpncore.h"
 int check_abi(int fd) {
     return TsnetSetTunFD(TsnetNewServer(), fd, 1280) + TsnetWireGuardStop();
 }
 C
-readelf -dW "$CORE_CACHE/consumer.so" | grep -F '(NEEDED)' | grep -F '[libvpncore.so]'
+readelf -dW "$CORE_CACHE/consumer-$CORE_TARGET_ABI.so" | grep -F '(NEEDED)' | grep -F '[libvpncore.so]'
 python3 "$PROJECT_ROOT/scripts/collect-third-party.py" --binary "$OUTPUT_DIR/libvpncore.so" \
   --go-binary "$GOROOT/bin/go" --module-cache "$GOMODCACHE" --go-source "$GOROOT" \
   --libtailscale-source "$SOURCE" --output "$OUTPUT_DIR/third_party_licenses"

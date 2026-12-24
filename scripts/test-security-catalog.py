@@ -49,9 +49,9 @@ class CatalogTest(unittest.TestCase):
             return json.dumps({'id': url.split('/')[-1].removesuffix('.json'), 'affected': []})
         return json.dumps(self.report)
 
-    def generate(self):
+    def generate(self, goarch='arm64'):
         with patch.object(sc, 'fetch', self.fetch), patch.object(sc, 'review'):
-            catalog = sc.synchronize(self.profile, self.index, self.binary)
+            catalog = sc.synchronize(self.profile, self.index, self.binary, goarch)
         check_catalog(json.dumps(catalog).encode(), self.profile, sc.sha256(sc.MANIFEST.read_bytes()))
         return {g['id']: g for g in catalog['groups']}
 
@@ -68,6 +68,9 @@ class CatalogTest(unittest.TestCase):
         for change in [dict(goos=['linux']), dict(goarch=['amd64']), dict(path='json')]:
             with patch.dict(imp, change):
                 self.assertNotIn('CVE-2026-97050', self.generate()['go-standard']['cves'])
+        with patch.dict(imp, dict(goarch=['amd64'])):
+            self.assertIn('CVE-2026-97050', self.generate('amd64')['go-standard']['cves'])
+            self.assertNotIn('CVE-2026-97050', self.generate('arm64')['go-standard']['cves'])
 
     def test_reintroduced_or_other_branch(self):
         self.entry = affected('stdlib', 'encoding/json', '1.27.5')

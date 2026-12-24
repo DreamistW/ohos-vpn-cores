@@ -1,6 +1,6 @@
 # ohos-vpn-cores
 
-OpenHarmony / HarmonyOS arm64 的 Tailscale 与标准 WireGuard 适配。两个协议和诊断 ABI 装配到 **一个 `libvpncore.so`，共用一份 Go runtime**。协议源码分开维护，宿主选择一种模式使用。
+OpenHarmony / HarmonyOS `arm64-v8a` 与 `x86_64` 的 Tailscale 与标准 WireGuard 适配。两个协议和诊断 ABI 装配到 **一个 `libvpncore.so`，共用一份 Go runtime**；每个 ABI 分别构建、校验并发布独立归档。协议源码分开维护，宿主选择一种模式使用。
 
 ## 构建核心
 
@@ -15,28 +15,29 @@ python3 scripts/prepare-libtailscale-source.py --work-root "$CORE_SOURCE_WORK"
 export OHOS_GO_ROOT="$TOOLCHAIN_WORK/target"
 export DEVECO_CLI_CLT_PATH="$VERIFIED_CLT_ROOT"
 bash scripts/build-core-ohos.sh "$CORE_SOURCE_WORK/source"
-python3 scripts/security_catalog.py --output dist/security-patch-catalog.json
+python3 scripts/security_catalog.py --dist dist/arm64-v8a --goarch arm64 --output dist/arm64-v8a/security-patch-catalog.json
+python3 scripts/security_catalog.py --dist dist/x86_64 --goarch amd64 --output dist/x86_64/security-patch-catalog.json
 python3 scripts/package-core.py
 ```
 
-`dist/` 输出 `libvpncore.so`、`libvpncore.h`、`core-build-id.txt` 和 `SHA256SUMS.json`，必须成套使用。输出与缓存不提交 Git。核心不依赖任何产品工程目录或私有构建机；完整版本图由锁定的 libtailscale module 提供。
+`build-core-ohos.sh` 依次为 `arm64-v8a`（Go `GOARCH=arm64`，Clang `aarch64-linux-ohos`，ELF `AArch64`）和 `x86_64`（Go `GOARCH=amd64`，Clang `x86_64-linux-ohos`，ELF `X86-64`）构建。`dist/<abi>/` 分别输出 `libvpncore.so`、`libvpncore.h`、`core-build-id.txt`、`SHA256SUMS.json`、`third_party_licenses/` 和 `security-patch-catalog.json`，每个 ABI 必须成套使用；`package-core.py` 在 `dist/` 生成 `ohos-vpn-cores-arm64-v8a.tar.gz`、`ohos-vpn-cores-x86_64.tar.gz`、`core-manifest.json`（ARM64）、`core-manifest-x86_64.json` 和 `SHA256SUMS.txt`。输出与缓存不提交 Git。核心不依赖任何产品工程目录或私有构建机；完整版本图由锁定的 libtailscale module 提供。
 
 ## 工具链更新与发布
 
 - `python3 scripts/update-toolchain.py --bump` 检查最新稳定版，核对 GitHub Release 资产摘要和 `toolchain-manifest.json`，仅在升级时递增 VPN `VERSION` 的补丁号。可加 `--tag go1.27.5-ohos.1` 指定工具链。锁中 `go_version` 不带 `go`，profile 和核心 manifest 使用 `go` 前缀。依赖补丁中的 `go` 指令是模块最低版本。访问 GitHub API 时通过 `GH_TOKEN` 认证，避免匿名共享出口配额耗尽。
 - 完整保留工具链工作目录。`python3 scripts/prepare-ohos-go-toolchain.py --work-root "$TOOLCHAIN_WORK" --verify-only` 只校验。安装树、归档或身份不匹配时使用新目录；不会从本地文件重建信任记录。
-- 手动发布可推送与 `VERSION` 一致的新标签。每日自动升级由下面的工作流直接完成构建、打标签及发布。
-- 下载 `ohos-vpn-cores-arm64-v8a.tar.gz`，先用同版 `SHA256SUMS.txt` 执行 `sha256sum -c SHA256SUMS.txt`。归档根含库、头文件、构建 ID、摘要、原始 profile、锁、`core-manifest.json` 与许可。CI 从实际 ELF 重新收集依赖许可，并用 API 26 Clang 链接同时引用两种协议的 C 消费库。
+- 手动发布可推送与 `VERSION` 一致的新标签（稳定版 `vX.Y.Z` 或预发布 `vX.Y.Z-pre.N` / `vX.Y.Z-rc.N`）；带预发布后缀的标签会创建 GitHub Pre-release，不替换 Latest Release。每日自动升级由下面的工作流直接完成构建、打标签及发布。
+- 下载对应 ABI 的 `ohos-vpn-cores-arm64-v8a.tar.gz` 或 `ohos-vpn-cores-x86_64.tar.gz`，先用同版 `SHA256SUMS.txt` 执行 `sha256sum -c SHA256SUMS.txt`。归档根含库、头文件、构建 ID、摘要、原始 profile、锁、`core-manifest.json` 与许可；顶层 `core-manifest-x86_64.json` 是 x86_64 归档对应的发布清单。CI 从实际 ELF 重新收集依赖许可，并用 API 26 Clang 按各自目标三元组链接同时引用两种协议的 C 消费库。
 
-- 从 `v0.1.2` 起，校验归档后可用 `tar -xOf ohos-vpn-cores-arm64-v8a.tar.gz security-patch-catalog.json` 读取归档根的安全补丁清单。消费端应将清单与同包 `core-profile.json`、`upstream.lock` 和 `core-manifest.json` 一起保存、核对，按实际采用的核心版本审查补丁；旧版归档缺少清单不代表没有安全风险。
-- 本地打包时，在构建完成后执行 `python3 scripts/security_catalog.py --output dist/security-patch-catalog.json`，再运行 `python3 scripts/package-core.py`。生成器以 `patches/security-baseline.json` 为已审核基线，结合实际链接模块、Go 漏洞库、Tailscale 公告和 GitHub 安全公告筛选新增修复。证据不足的记录在构建日志中标记为 `REVIEW`，不列入已修复清单。
+- 从 `v0.1.2` 起，校验归档后可用 `tar -xOf ohos-vpn-cores-arm64-v8a.tar.gz security-patch-catalog.json`（x86_64 使用对应归档）读取归档根的安全补丁清单。消费端应将清单与同包 `core-profile.json`、`upstream.lock` 和 `core-manifest.json` 一起保存、核对，按实际采用的核心版本审查补丁；旧版归档缺少清单不代表没有安全风险。
+- 本地打包时，在构建完成后分别执行对应 ABI 的 `security_catalog.py --dist dist/<abi> --goarch <arm64|amd64> --output dist/<abi>/security-patch-catalog.json`，再运行 `python3 scripts/package-core.py`。生成器以 `patches/security-baseline.json` 为已审核基线，结合实际链接模块、Go 漏洞库、Tailscale 公告和 GitHub 安全公告筛选新增修复。证据不足的记录在构建日志中标记为 `REVIEW`，不列入已修复清单。
 
 ## 自动升级 Go、Tailscale 与 WireGuard
 
 在 **Actions → Check Go, Tailscale and WireGuard updates → Run workflow** 选择 `tailscale`、`wireguard`、`go-ohos-port` 或 `all`。每日 03:17 UTC 也会检查全部来源。升级只在 `main` 上发起，仓库规则需允许 Actions 写入本仓库 `main`、新标签和 Release。
 
-- `go-ohos-port` 使用 `go1.x.y-ohos.N`，先比较实际 Go 版本，再按数字比较同版修订号 `N`。旧 `v0.2.0` 对应 Go 1.27.5 修订 0；可直接升级至 `go1.27.5-ohos.1`。标签与清单不符、Go 降级或同版修订回退都会终止更新。
-- VPN Release 标题仅使用独立版本号，例如 `v0.1.2`。两条发布流程均按发布提交的锁在正文列出 Tailscale、WireGuard 完整伪版本、Go 版本和工具链标签。
+- `go-ohos-port` 使用 `go1.x.y-ohos.N`，先比较实际 Go 版本，再按数字比较同版修订号 `N`。旧 `v0.2.0` 对应 Go 1.27.5 修订 0；可直接升级至 `go1.27.5-ohos.1`。标签与清单不符、Go 降级或同版修订回退都会终止更新。清单可由历史 `schema: 1`（`target: openharmony/arm64`）迁移至双目标 `schema: 2`（`targets: ["openharmony/arm64", "openharmony/amd64"]`）。
+- VPN Release 标题仅使用独立版本号，例如 `v0.1.2`。两条发布流程均按发布提交的锁在正文列出 Tailscale、WireGuard 完整伪版本、Go 版本和工具链标签；双 ABI 发布同时列出 `openharmony/arm64` 与 `openharmony/amd64`。
 - Tailscale 跟踪 `tailscale.com` 稳定版本；WireGuard 跟踪实际链接的 `github.com/tailscale/wireguard-go`，使用 Go 解析出的精确版本和模块摘要。两协议共用一份 WireGuard 实现。Tailscale 升级若要求更新的 WireGuard，按 Go 模块解析结果一并更新；不回退已采用的新版本。
 - 每轮先核对 `VERSION` 标签与最近修改版本号的提交，验证 Release 归档、清单和摘要。若发布中断，已有归档可直接补齐缺少的清单或摘要并完成草稿；缺少归档时本轮只从标签重建补发。标签、提交或已上传资产身份冲突时停止，不覆盖资产，也不进入下一次升级。
 - `all` 在 `contents: read` 任务中按 Go → Tailscale → WireGuard 顺序生成一个候选，`VERSION` 补丁号只递增一次。无更新就跳过构建；任一步失败会终止本轮，可单独选择组件重试。候选使用锁定的 OHOS Go 工具链交叉编译并链接 API 26 C 调用方。
@@ -97,7 +98,8 @@ Tailscale 使用同一头文件中的 `TsnetNewServer`、`TsnetSetTunFD`、`Tsne
 
 ```powershell
 devecocli create --app-name VpnCoreConsumer --bundle-name com.example.vpncoreconsumer --api-level 26 --device-types 2in1 --project-path $ConsumerProject
-python examples/harmonyos/install.py --project $ConsumerProject --distribution $CoreDist
+python examples/harmonyos/install.py --project $ConsumerProject --distribution $CoreDist --abi arm64-v8a
+# 如需 x86_64 示例改用 --abi x86_64；$CoreDist 可直接指向含 libvpncore.so 的 dist/<abi>。
 # 在独立工程中配置自己的开发签名；签名材料不能提交。
 Set-Location $ConsumerProject
 devecocli check lint

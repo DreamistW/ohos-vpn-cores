@@ -24,6 +24,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project', type=Path, required=True)
     parser.add_argument('--distribution', type=Path, required=True)
+    parser.add_argument('--abi', choices=('arm64-v8a', 'x86_64'), default='arm64-v8a')
     args = parser.parse_args()
     example = Path(__file__).resolve().parent
     core = example.parents[1]
@@ -31,6 +32,8 @@ def main():
     from core_profile import compute_build_id
     project = args.project.resolve(strict=True)
     distribution = args.distribution.resolve(strict=True)
+    if not (distribution / 'libvpncore.so').is_file():
+        distribution = (distribution / args.abi).resolve(strict=True)
     identity = (distribution / 'core-build-id.txt').read_text().strip()
     if identity != compute_build_id(core):
         raise ValueError('distribution differs from this component checkout')
@@ -43,8 +46,8 @@ def main():
             raise ValueError('invalid core ELF or source identity')
     native = project / 'entry/src/main/cpp'
     (native / 'include').mkdir(parents=True, exist_ok=True)
-    (project / 'entry/libs/arm64-v8a').mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(distribution / 'libvpncore.so', project / 'entry/libs/arm64-v8a/libvpncore.so')
+    (project / 'entry/libs' / args.abi).mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(distribution / 'libvpncore.so', project / 'entry/libs' / args.abi / 'libvpncore.so')
     shutil.copyfile(distribution / 'libvpncore.h', native / 'include/libvpncore.h')
     for name in ('CMakeLists.txt', 'consumer.cpp'):
         shutil.copyfile(example / name, native / name)
@@ -58,7 +61,7 @@ def main():
         shutil.copyfile(example / name, destination)
     profile = read_json5(project / 'entry/build-profile.json5')
     profile.setdefault('buildOption', {})['externalNativeOptions'] = {
-        'path': './src/main/cpp/CMakeLists.txt', 'arguments': '', 'cppFlags': ''}
+        'path': './src/main/cpp/CMakeLists.txt', 'arguments': '', 'cppFlags': '', 'abiFilters': [args.abi]}
     save(project / 'entry/build-profile.json5', profile)
     package = read_json5(project / 'entry/oh-package.json5')
     package.setdefault('dependencies', {})['libconsumer.so'] = 'file:./src/main/cpp/types/libconsumer'
@@ -72,7 +75,7 @@ def main():
     module['module']['requestPermissions'] = [{'name': 'ohos.permission.INTERNET'}]
     save(project / 'entry/src/main/module.json5', module)
     save(project / 'core-dependency.json', {'repository': 'https://github.com/DreamistW/ohos-vpn-cores',
-                                          'build_id': identity, 'sha256': checksums})
+                                          'build_id': identity, 'abi': args.abi, 'sha256': checksums})
     print('CONSUMER_INSTALL PASS build_id=' + identity)
 
 

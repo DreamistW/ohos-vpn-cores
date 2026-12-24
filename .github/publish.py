@@ -13,10 +13,12 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import core_profile as core
 from release_checks import CATALOG, check_catalog, check_files, check_notices, digest, parse, require, unique
 
-ARCHIVE = 'ohos-vpn-cores-arm64-v8a.tar.gz'
-MANIFEST = 'core-manifest.json'
+TARGET_IDS = tuple(core.TARGETS)
+ARCHIVES = tuple(core.TARGETS[abi]['asset'] for abi in TARGET_IDS)
+MANIFESTS = tuple(core.TARGETS[abi]['manifest'] for abi in TARGET_IDS)
 SUMS = 'SHA256SUMS.txt'
-ASSETS = (ARCHIVE, MANIFEST, SUMS)
+ASSETS = (*ARCHIVES, *MANIFESTS, SUMS)
+LEGACY_ASSETS = (ARCHIVES[0], MANIFESTS[0], SUMS)
 PROFILE = 'patches/core-go1274.json'
 LOCK = 'libtailscale/upstream.lock'
 VERSION = r'v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
@@ -113,8 +115,16 @@ def candidate(bundle, base, old):
     return version, commit
 
 
-def verify(path, version, commit):
+def supports_dual(commit):
+    try:
+        return 'x86_64' in git('show', commit + ':scripts/core_profile.py')
+    except subprocess.CalledProcessError:
+        return False
+
+
+def verify(path, version, commit, abi='arm64-v8a'):
     # Never import scripts from the checked worktree or extract archive paths.
+    spec = core.TARGETS[abi]
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / 'source'
         git('-c', 'core.autocrlf=false', 'worktree', 'add', '--quiet', '--detach', str(root), commit)
@@ -122,11 +132,11 @@ def verify(path, version, commit):
             core.PROJECT, core.LOCK, core.MANIFEST = root, root / LOCK, root / PROFILE
             core.toolchain_identity()
             profile, lock = core.load_profile(), core.read_lock()
-            for spec in profile['components'].values():
-                require(digest((root / 'patches' / spec['patch']).read_bytes()) == spec['patch_sha256'], 'bad patch')
+            for item in profile['components'].values():
+                require(digest((root / 'patches' / item['patch']).read_bytes()) == item['patch_sha256'], 'bad patch')
             identity = core.compute_build_id(root)
             manifest = dict(schema=1, version=version, sourceCommit=commit, buildId=identity, abiVersion=1,
-                            target='openharmony/arm64', goVersion=lock['upstream_go_tag'],
+                            target=spec['target'], goVersion=lock['upstream_go_tag'],
                             toolchainRelease=lock['go_toolchain_release'], toolchainSha256=lock['go_toolchain_sha256'])
             expected = {name: (root / source).read_bytes() for name, source in {
                 'core-profile.json': PROFILE, 'upstream.lock': LOCK, 'AUTHORS': 'AUTHORS',
@@ -134,7 +144,7 @@ def verify(path, version, commit):
         finally:
             core.PROJECT, core.LOCK, core.MANIFEST = ROOT, ROOT / LOCK, ROOT / PROFILE
             git('worktree', 'remove', '--force', str(root))
-    expected[MANIFEST] = (json.dumps(manifest, indent=2)+'\n').encode()
+    expected['core-manifest.json'] = (json.dumps(manifest, indent=2)+'\n').encode()
     allowed = expected.keys() | {'libvpncore.so', 'libvpncore.h', 'core-build-id.txt', 'SHA256SUMS.json',
                                  'third_party_licenses/index.json'}
     if version not in ('v0.1.0', 'v0.1.1'):
@@ -150,10 +160,22 @@ def verify(path, version, commit):
             budget -= item.size
             files[name] = archive.extractfile(item).read()
     require(all(files.get(k) == v for k, v in expected.items()), 'archive source or manifest mismatch')
-    check_notices(files, profile, check_files(files, identity, profile))
+    check_notices(files, profile, check_files(files, identity, profile, abi))
     if CATALOG in allowed:
         check_catalog(files[CATALOG], profile, lock['core_profile_sha256'])
-    return {MANIFEST: expected[MANIFEST], SUMS: f'{digest(path.read_bytes())}  {ARCHIVE}\n'.encode()}
+    return expected['core-manifest.json']
+
+
+def expected_release(folder, version, commit, abis):
+    expected = {}
+    sums = []
+    for abi in abis:
+        spec = core.TARGETS[abi]
+        path = folder / spec['asset']
+        expected[spec['manifest']] = verify(path, version, commit, abi)
+        sums.append(f'{digest(path.read_bytes())}  {path.name}\n')
+    expected[SUMS] = ''.join(sums).encode()
+    return expected
 
 
 def release(version):
@@ -187,7 +209,8 @@ def release_text(version, commit, body=''):
     title = version
     summary = (f'- Tailscale (`tailscale.com`): `{ts}`\n'
                f'- WireGuard (`github.com/tailscale/wireguard-go`): `{wg}`\n'
-               f'- Go: `{go}` (`go-ohos-port`: `{port}`)')
+               f'- Go: `{go}` (`go-ohos-port`: `{port}`)\n'
+               '- Targets: `openharmony/arm64` (`arm64-v8a`), `openharmony/amd64` (`x86_64`)')
     if body.replace('\r\n', '\n').startswith(summary):
         return title, body
     return title, summary + ('\n\n' + body if body else '')
@@ -205,13 +228,19 @@ def backfill():
 def reconcile(version, commit, incoming=None):
     record = release(version)
     existing = inventory(record)
-    if incoming is None and ARCHIVE not in existing:
+    dual = incoming is not None or supports_dual(commit)
+    abis = TARGET_IDS if dual else TARGET_IDS[:1]
+    archive_names = tuple(core.TARGETS[abi]['asset'] for abi in abis)
+    manifest_names = tuple(core.TARGETS[abi]['manifest'] for abi in abis)
+    expected_names = (*archive_names, *manifest_names, SUMS)
+    if incoming is None and not all(name in existing for name in archive_names):
         return False
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        path = folder / ARCHIVE
-        path.write_bytes(existing[ARCHIVE] if ARCHIVE in existing else (incoming / ARCHIVE).read_bytes())
-        for name, data in verify(path, version, commit).items():
+        for name in archive_names:
+            path = folder / name
+            path.write_bytes(existing[name] if name in existing else (incoming / name).read_bytes())
+        for name, data in expected_release(folder, version, commit, abis).items():
             (folder / name).write_bytes(data)
         require(all((folder / k).read_bytes() == v for k, v in existing.items()), 'conflicting published assets')
         if not record:
@@ -219,12 +248,12 @@ def reconcile(version, commit, incoming=None):
             record = parse(api('releases', '-f', 'tag_name='+version, '-f', 'target_commitish='+commit,
                                '-f', 'name='+title, '-f', 'body='+body, '-F', 'draft=true', '-F', 'generate_release_notes=true'))
         rid = int(record['id'])
-        for name in ASSETS:  # Archive first: sidecars are recoverable from its exact bytes.
+        for name in expected_names:  # Archives first: sidecars are recoverable from their exact bytes.
             if name not in existing:
                 subprocess.run(['gh', 'release', 'upload', version, str(folder / name)], check=True)
-        if len(existing) != len(ASSETS):
+        if len(existing) != len(expected_names):
             actual = inventory(parse(api(f'releases/{rid}')))
-            require(actual == {k: (folder / k).read_bytes() for k in ASSETS}, 'upload verification failed')
+            require(actual == {k: (folder / k).read_bytes() for k in expected_names}, 'upload verification failed')
         if record['draft'] or record['prerelease']:
             published = parse(api(f'releases/{rid}', '-X', 'PATCH', '-F', 'draft=false', '-F', 'prerelease=false'))
             require(not published['draft'] and not published['prerelease'], 'release still incomplete')
@@ -247,16 +276,26 @@ def main():
         return
     incoming = Path(os.environ['RUNNER_TEMP']) / 'incoming'
     rebuild = os.environ.get('REBUILD')
-    names = set(ASSETS) if rebuild else {*ASSETS, 'candidate.bundle'}
-    require({p.name for p in incoming.iterdir()} == names and all(
-        p.is_file() and not p.is_symlink() for p in incoming.iterdir()), 'invalid artifact inventory')
+    names = {p.name for p in incoming.iterdir()}
+    if rebuild:
+        abis = TARGET_IDS if ARCHIVES[1] in names else TARGET_IDS[:1]
+        expected_names = set(core.TARGETS[abi]['asset'] for abi in abis) | \
+            set(core.TARGETS[abi]['manifest'] for abi in abis) | {SUMS}
+        require(names == expected_names and all(
+            p.is_file() and not p.is_symlink() for p in incoming.iterdir()), 'invalid artifact inventory')
+    else:
+        require(names == {*ASSETS, 'candidate.bundle'} and all(
+            p.is_file() and not p.is_symlink() for p in incoming.iterdir()), 'invalid artifact inventory')
+        abis = TARGET_IDS
     if rebuild:
         require(rebuild == tag, 'recovery tag changed')
     else:
         require(reconcile(version, tag), 'previous release incomplete')
         version, tag = candidate(incoming / 'candidate.bundle', base, version)
         require(not release(version), 'next release already exists')
-    for name, data in verify(incoming / ARCHIVE, version, tag).items():
+    expected = expected_release(incoming, version, tag, abis)
+    require({p.name for p in incoming.iterdir() if p.suffix != '.bundle'} >= set(expected), 'missing sidecar')
+    for name, data in expected.items():
         require((incoming / name).read_bytes() == data, 'invalid sidecar')
     current()
     if not rebuild:

@@ -17,6 +17,26 @@ PROJECT = Path(__file__).resolve().parents[1]
 MANIFEST = PROJECT / "patches/core-go1274.json"
 TOOLS = ("bin/go", "bin/gofmt", "pkg/tool/linux_amd64/compile",
          "pkg/tool/linux_amd64/link", "pkg/tool/linux_amd64/asm")
+TARGETS = {
+    'arm64-v8a': {
+        'target': 'openharmony/arm64',
+        'goarch': 'arm64',
+        'triple': 'aarch64-linux-ohos',
+        'elf_machine': 183,
+        'elf_label': 'AArch64',
+        'asset': 'ohos-vpn-cores-arm64-v8a.tar.gz',
+        'manifest': 'core-manifest.json',
+    },
+    'x86_64': {
+        'target': 'openharmony/amd64',
+        'goarch': 'amd64',
+        'triple': 'x86_64-linux-ohos',
+        'elf_machine': 62,
+        'elf_label': 'X86-64',
+        'asset': 'ohos-vpn-cores-x86_64.tar.gz',
+        'manifest': 'core-manifest-x86_64.json',
+    },
+}
 
 
 def sha256(data):
@@ -226,8 +246,9 @@ def toolchain_proof(root):
         raise ValueError("unexpected actual Go version")
     targets = subprocess.check_output([str(root / "bin/go"), "tool", "dist", "list"],
                                       text=True, env=env).splitlines()
-    if "openharmony/arm64" not in targets:
-        raise ValueError("toolchain does not support openharmony/arm64")
+    required = {spec['target'] for spec in TARGETS.values()}
+    if not required <= set(targets):
+        raise ValueError("toolchain does not support " + ", ".join(sorted(required)))
     return actual
 
 

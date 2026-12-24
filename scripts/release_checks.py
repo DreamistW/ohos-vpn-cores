@@ -4,6 +4,8 @@ import json
 import re
 import struct
 
+from core_profile import TARGETS
+
 LIB, HEADER = 'libvpncore.so', 'libvpncore.h'
 
 
@@ -28,13 +30,17 @@ def parse(data):
     return json.loads(data, object_pairs_hook=unique)
 
 
-def check_abi(data, header):
-    """核对 ABI v1 的完整声明和 AArch64 动态符号表，不能用字符串命中替代导出。"""
+def check_abi(data, header, abi='arm64-v8a'):
+    """核对 ABI v1 的完整声明和目标架构动态符号表，不能用字符串命中替代导出。"""
+    spec = TARGETS[abi]
     declarations = sorted(re.findall(rb'^extern .*? (?:Go|Tsnet)\w+\(.*?\);', header, re.M))
     require(digest(b'\n'.join(declarations)) == 'fa74a4926cd98d6f9e092ed5a89b99958edc9342511900471089155582dda839'
             and b'typedef void (*ohos_product_callback)(uint64_t token);' in header
             and b'typedef uint64_t (*go_probe_callback)(uint64_t, uint64_t);' in header, 'unexpected ABI v1 header')
-    require(data[:7] == b'\x7fELF\x02\x01\x01' and data[16:20] == b'\x03\0\xb7\0', 'expected AArch64 shared ELF')
+    require(data[:7] == b'\x7fELF\x02\x01\x01'
+            and struct.unpack_from('<H', data, 16)[0] == 3
+            and struct.unpack_from('<H', data, 18)[0] == spec['elf_machine'],
+            f'expected {spec["elf_label"]} shared ELF')
     offset, = struct.unpack_from('<Q', data, 40)
     size, count = struct.unpack_from('<HH', data, 58)
     require(size == 64 and offset + count * size <= len(data), 'invalid ELF sections')
@@ -53,8 +59,9 @@ def check_abi(data, header):
     require(required <= exports, 'missing ABI exports: ' + str(required - exports))
 
 
-def check_files(files, build_id, profile):
+def check_files(files, build_id, profile, abi='arm64-v8a'):
     """本地 dist 与 Release 共用二进制、依赖和 ABI 校验。"""
+    spec = TARGETS[abi]
     sums = parse(files['SHA256SUMS.json'])
     require({LIB, HEADER} <= sums.keys() <= files.keys() - {'SHA256SUMS.json'}, 'invalid checksum inventory')
     for name, expected in sums.items():
@@ -62,7 +69,7 @@ def check_files(files, build_id, profile):
     data = files[LIB]
     require(files['core-build-id.txt'].decode().rstrip('\r\n') == build_id and build_id.encode() in data,
             'build identity mismatch')
-    check_abi(data, files[HEADER])
+    check_abi(data, files[HEADER], abi)
     info = data.index(b'\xff Go buildinf:\x08\x02') + 32
     version = profile['go_version'].encode()
     require(data[info:info+1+len(version)] == bytes([len(version)]) + version, 'Go version mismatch')
@@ -78,7 +85,7 @@ def check_files(files, build_id, profile):
     require(32 < length <= 1 << 20 and pos + length <= len(data), 'invalid Go buildinfo')
     metadata = data[pos+16:pos+length-16]
     require(all(b'build\t' + option + b'\n' in metadata for option in
-                (b'GOOS=openharmony', b'GOARCH=arm64', b'-buildmode=c-shared')), 'wrong Go target')
+                (b'GOOS=openharmony', b'GOARCH=' + spec['goarch'].encode(), b'-buildmode=c-shared')), 'wrong Go target')
     modules = unique((k.decode(), v.decode()) for k, v in re.findall(rb'(?m)^dep\t([^\t\r\n]+)\t([^\t\r\n]+)', metadata))
     for name, version in {'tailscale.com': profile['tailscale_module'],
                           profile['wireguard_module']: profile['wireguard_version']}.items():

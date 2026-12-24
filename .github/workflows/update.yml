@@ -97,13 +97,14 @@ jobs:
           python3 scripts/prepare-libtailscale-source.py --work-root "$RUNNER_TEMP/upstream"
           wait "$sdk"
           bash scripts/build-core-ohos.sh "$RUNNER_TEMP/upstream/source"
-      - name: Resolve security advisories and package verified core
+      - name: Resolve security advisories and package verified cores
         if: steps.prepare.outputs.ready == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [[ -f scripts/security_catalog.py ]]; then
-            python3 scripts/security_catalog.py --output dist/security-patch-catalog.json
+            python3 scripts/security_catalog.py --dist dist/arm64-v8a --goarch arm64 --output dist/arm64-v8a/security-patch-catalog.json
+            python3 scripts/security_catalog.py --dist dist/x86_64 --goarch amd64 --output dist/x86_64/security-patch-catalog.json
           fi
           python3 scripts/package-core.py
           git diff --exit-code HEAD
@@ -117,7 +118,9 @@ jobs:
           path: |
             dist/candidate.bundle
             dist/ohos-vpn-cores-arm64-v8a.tar.gz
+            dist/ohos-vpn-cores-x86_64.tar.gz
             dist/core-manifest.json
+            dist/core-manifest-x86_64.json
             dist/SHA256SUMS.txt
   publish:
     needs: [reconcile, build]

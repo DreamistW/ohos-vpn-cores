@@ -5,24 +5,17 @@ import re
 import subprocess
 import tarfile
 
-from core_profile import PROJECT, LOCK, MANIFEST, compute_build_id, load_profile, read_lock, sha256, toolchain_identity
+from core_profile import PROJECT, LOCK, MANIFEST, TARGETS, compute_build_id, load_profile, read_lock, sha256, toolchain_identity
 from release_checks import CATALOG, check_catalog, check_files, check_notices, require
 
-ASSET = 'ohos-vpn-cores-arm64-v8a.tar.gz'
+VERSION_PATTERN = re.compile(r'^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:pre|rc)\.[1-9][0-9]*)?$')
 
 
-def main():
-    toolchain_identity()
-    lock = read_lock()
-    dist = PROJECT / 'dist'
-    build_id = compute_build_id(PROJECT)
-    version = (PROJECT / 'VERSION').read_text().strip()
-    if not re.fullmatch(r'v\d+\.\d+\.\d+', version):
-        raise ValueError('invalid version')
-    profile = load_profile()
+def package_target(abi, spec, profile, lock, build_id, version):
+    dist = PROJECT / 'dist' / abi
     names = ['libvpncore.so', 'libvpncore.h', 'core-build-id.txt', 'SHA256SUMS.json']
     files = {name: (dist / name).read_bytes() for name in names}
-    modules = check_files(files, build_id, profile)
+    modules = check_files(files, build_id, profile, abi)
     notices = dist / 'third_party_licenses'
     require(not notices.is_symlink() and notices.is_dir(), 'invalid license root')
     for path in notices.rglob('*'):
@@ -40,17 +33,35 @@ def main():
     check_catalog(files[CATALOG], profile, lock['core_profile_sha256'])
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=PROJECT, text=True).strip()
     manifest = dict(schema=1, version=version, sourceCommit=commit, buildId=build_id, abiVersion=1,
-                    target='openharmony/arm64', goVersion=lock['upstream_go_tag'],
+                    target=spec['target'], goVersion=lock['upstream_go_tag'],
                     toolchainRelease=lock['go_toolchain_release'], toolchainSha256=lock['go_toolchain_sha256'])
     (dist / 'core-manifest.json').write_bytes((json.dumps(manifest, indent=2) + '\n').encode())
-    with tarfile.open(dist / ASSET, 'w:gz') as package:
+    archive = PROJECT / 'dist' / spec['asset']
+    with tarfile.open(archive, 'w:gz') as package:
         for name in (*sorted(files), 'core-manifest.json'):
             require(not (dist / name).is_symlink(), 'unsafe release link')
             package.add(dist / name, arcname=name)
         package.add(MANIFEST, arcname='core-profile.json')
         for path in (LOCK, PROJECT / 'LICENSE', PROJECT / 'THIRD_PARTY_NOTICES.md', PROJECT / 'AUTHORS'):
             package.add(path, arcname=path.name)
-    (dist / 'SHA256SUMS.txt').write_bytes(f'{sha256((dist / ASSET).read_bytes())}  {ASSET}\n'.encode())
+    return (json.dumps(manifest, indent=2) + '\n').encode()
+
+
+def main():
+    toolchain_identity()
+    lock = read_lock()
+    dist_root = PROJECT / 'dist'
+    build_id = compute_build_id(PROJECT)
+    version = (PROJECT / 'VERSION').read_text().strip()
+    if not VERSION_PATTERN.fullmatch(version):
+        raise ValueError('invalid version')
+    profile = load_profile()
+    sums = []
+    for abi, spec in TARGETS.items():
+        manifest = package_target(abi, spec, profile, lock, build_id, version)
+        (dist_root / spec['manifest']).write_bytes(manifest)
+        sums.append(f'{sha256((dist_root / spec["asset"]).read_bytes())}  {spec["asset"]}\n')
+    (dist_root / 'SHA256SUMS.txt').write_text(''.join(sums))
 
 
 if __name__ == '__main__':

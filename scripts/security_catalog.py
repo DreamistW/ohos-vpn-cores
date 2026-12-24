@@ -138,14 +138,14 @@ def trusted_fix(url, name):
     return bool(repo and re.fullmatch(r'https://github\.com/' + re.escape(repo) + r'/commit/[a-f0-9]{40}', url))
 
 
-def applicable(imp):
+def applicable(imp, goarch='arm64'):
     return ((not imp.get('goos') or 'openharmony' in imp['goos']) and
-            (not imp.get('goarch') or 'arm64' in imp['goarch']))
+            (not imp.get('goarch') or goarch in imp['goarch']))
 
 
-def linked(entry, binary):
+def linked(entry, binary, goarch='arm64'):
     for imp in entry.get('ecosystem_specific', {}).get('imports', []):
-        if not applicable(imp):
+        if not applicable(imp, goarch):
             continue
         prefix = b'\0' + imp['path'].encode() + b'.'
         symbols = set(imp.get('symbols', []))
@@ -212,7 +212,7 @@ def bulletins(group, html):
         review(key, TS + '#' + key.lower())
 
 
-def synchronize(profile, index, binary):
+def synchronize(profile, index, binary, goarch='arm64'):
     require(index['schema'] == 1, 'unknown linked inventory')
     modules = unique((m['module'], m['version']) for m in index['modules'])
     for name, tag in {**protocol_modules(profile), 'golang/go': profile['go_version'],
@@ -261,7 +261,7 @@ def synchronize(profile, index, binary):
                 package = entry['package']
                 tag = baseline[key].get(package['name'])
                 imports = entry.get('ecosystem_specific', {}).get('imports', [])
-                if tag and package['ecosystem'] == 'Go' and (not imports or any(map(applicable, imports))):
+                if tag and package['ecosystem'] == 'Go' and (not imports or any(applicable(imp, goarch) for imp in imports)):
                     require(not affected_now(entry, tag), f'baseline affected: {key} {package["name"]} {tag}')
             if key not in candidates:
                 continue
@@ -282,7 +282,7 @@ def synchronize(profile, index, binary):
                 continue
             fixed = fixed_at(entry, targets[name])
             fixes = [url for url in urls if trusted_fix(url, name)]
-            if not fixes or not fixed or not linked(entry, binary):
+            if not fixes or not fixed or not linked(entry, binary, goarch):
                 review(key, name)
                 continue
             related = {a for a in aliases if a.startswith('GHSA-')} | {
@@ -340,10 +340,12 @@ def synchronize(profile, index, binary):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--dist', type=Path, default=None)
+    parser.add_argument('--goarch', choices=('arm64', 'amd64'), default='arm64')
     args = parser.parse_args()
-    dist = PROJECT / 'dist'
+    dist = args.dist if args.dist is not None else PROJECT / 'dist'
     catalog = synchronize(load_profile(), parse((dist / 'third_party_licenses/index.json').read_bytes()),
-                          (dist / 'libvpncore.so').read_bytes())
+                          (dist / 'libvpncore.so').read_bytes(), args.goarch)
     args.output.write_bytes((json.dumps(catalog, ensure_ascii=False, indent=2) + '\n').encode())
     print('SECURITY_CATALOG PASS references=' + str(len(catalog['references'])))
 

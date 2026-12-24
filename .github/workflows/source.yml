@@ -29,7 +29,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 75
     outputs:
       release: ${{ steps.version.outputs.release }}
     steps:
@@ -43,7 +43,7 @@ jobs:
           PUBLISH_TAG: ${{ inputs.publish_tag }}
         run: |
           version=$(cat VERSION)
-          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(pre|rc)\.[0-9]+)?$ ]]
           if [[ $GITHUB_REF_TYPE == tag && ($GITHUB_EVENT_NAME == push || $PUBLISH_TAG == true) ]]; then
             test "$version" = "$GITHUB_REF_NAME"
             echo "release=$version" >> "$GITHUB_OUTPUT"
@@ -70,11 +70,12 @@ jobs:
           OHOS_SDK_NATIVE: ${{ runner.temp }}/sdk/native
         run: |
           bash scripts/build-core-ohos.sh "$RUNNER_TEMP/upstream/source"
-      - name: Resolve security advisories and package verified core
+      - name: Resolve security advisories and package verified cores
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/security_catalog.py --output dist/security-patch-catalog.json
+          python3 scripts/security_catalog.py --dist dist/arm64-v8a --goarch arm64 --output dist/arm64-v8a/security-patch-catalog.json
+          python3 scripts/security_catalog.py --dist dist/x86_64 --goarch amd64 --output dist/x86_64/security-patch-catalog.json
           python3 scripts/package-core.py
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
@@ -83,7 +84,9 @@ jobs:
           if-no-files-found: error
           path: |
             dist/ohos-vpn-cores-arm64-v8a.tar.gz
+            dist/ohos-vpn-cores-x86_64.tar.gz
             dist/core-manifest.json
+            dist/core-manifest-x86_64.json
             dist/SHA256SUMS.txt
   release:
     needs: build
@@ -107,10 +110,18 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           test "$(jq -r .sourceCommit core-manifest.json)" = "$GITHUB_SHA"
           test "$(jq -r .version core-manifest.json)" = "$VERSION"
+          test "$(jq -r .target core-manifest.json)" = openharmony/arm64
+          test "$(jq -r .sourceCommit core-manifest-x86_64.json)" = "$GITHUB_SHA"
+          test "$(jq -r .version core-manifest-x86_64.json)" = "$VERSION"
+          test "$(jq -r .target core-manifest-x86_64.json)" = openharmony/amd64
           if [[ $GITHUB_REF_TYPE != tag ]]; then
             gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$VERSION" -f sha="$GITHUB_SHA" ||
               test "$(gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --jq .object.sha)" = "$GITHUB_SHA"
           fi
           title=$(python3 .github/publish.py notes)
-          gh release create "$VERSION" --verify-tag --generate-notes --title "$title" --notes-file release-notes.md \
-            ohos-vpn-cores-arm64-v8a.tar.gz core-manifest.json SHA256SUMS.txt
+          release_flags=(--verify-tag --generate-notes --title "$title" --notes-file release-notes.md)
+          if [[ $VERSION == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$VERSION" "${release_flags[@]}" \
+            ohos-vpn-cores-arm64-v8a.tar.gz ohos-vpn-cores-x86_64.tar.gz core-manifest.json core-manifest-x86_64.json SHA256SUMS.txt

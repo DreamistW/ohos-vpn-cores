@@ -18,14 +18,28 @@ def semver(tag):
     return tuple(map(int, tag[1:].split('.')))
 
 
+def bump_version(version):
+    prerelease = re.fullmatch(r'(v\d+\.\d+\.\d+)-(pre|rc)\.(\d+)', version)
+    if prerelease:
+        return f'{prerelease[1]}-{prerelease[2]}.{int(prerelease[3]) + 1}'
+    major, minor, patch = semver(version)
+    return f'v{major}.{minor}.{patch + 1}'
+
+
 def update(manifest, tag, archive_digest, bump):
     lock = read_lock()
     go = manifest['goVersion'].removeprefix('go')
-    if (manifest['schema'] != 1 or manifest['version'] != tag or
-            manifest['asset'] != ASSET or manifest['target'] != 'openharmony/arm64' or
+    if manifest.get('schema') == 1:
+        supported = manifest.get('target') == 'openharmony/arm64'
+    elif manifest.get('schema') == 2:
+        supported = manifest.get('targets') == ['openharmony/arm64', 'openharmony/amd64']
+    else:
+        supported = False
+    if (not supported or manifest.get('version') != tag or
+            manifest.get('asset') != ASSET or
             not re.fullmatch(r'1\.\d+\.\d+', go) or not re.fullmatch('[a-f0-9]{64}', archive_digest) or
-            archive_digest == '0' * 64 or manifest['sha256'] != archive_digest or
-            not all(re.fullmatch('[a-f0-9]{40}', manifest[k]) for k in ('goCommit', 'sourceCommit'))):
+            archive_digest == '0' * 64 or manifest.get('sha256') != archive_digest or
+            not all(re.fullmatch('[a-f0-9]{40}', manifest.get(k, '')) for k in ('goCommit', 'sourceCommit'))):
         raise ValueError('invalid release manifest or asset digest')
     current = toolchain_version(lock['go_toolchain_release'], lock['go_version'])
     target = toolchain_version(tag, go)
@@ -55,8 +69,7 @@ def update(manifest, tag, archive_digest, bump):
     module.write_bytes(re.sub(r'(?m)^go [\d.]+$', 'go ' + go, module.read_text()).encode())
     if bump:
         version = PROJECT / 'VERSION'
-        major, minor, patch = semver(version.read_text().strip())
-        version.write_bytes(f'v{major}.{minor}.{patch+1}\n'.encode())
+        version.write_bytes((bump_version(version.read_text().strip()) + '\n').encode())
 
 
 def api_request(url, accept='application/vnd.github+json'):

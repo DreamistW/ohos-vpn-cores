@@ -6,7 +6,7 @@ llvm="$OHOS_SDK_NATIVE/llvm/bin"
 sysroot="$OHOS_SDK_NATIVE/sysroot"
 test -x "$llvm/clang"
 test -x "$llvm/ld.lld" || test -x "$llvm/lld"
-test -d "$sysroot/usr/lib/aarch64-linux-ohos"
+test -d "$sysroot/usr/lib"
 
 # 某些 SDK 的 Clang 依赖与宿主发行版不同的 libxml2 SONAME。
 sdk_lib="$OHOS_SDK_NATIVE/llvm/lib"
